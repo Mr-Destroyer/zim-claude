@@ -2,16 +2,17 @@
 
 <h1>zim-claude</h1>
 
-<p><strong>Claude Code, pointed at Numes.</strong></p>
+<p><strong>Claude Code, pointed at CanTrust.</strong></p>
 
 <p>Same flags, same subcommands, same interactive UI as <code>claude</code> —<br>
-it just talks to Numes instead of Anthropic.</p>
+it just talks to CanTrust instead of Anthropic.</p>
 
 <p>
 <a href="#install"><img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-2f81f7?style=flat-square" alt="Platform"></a>
-<a href="#numes"><img src="https://img.shields.io/badge/Numes-one%20key-2f81f7?style=flat-square" alt="Numes"></a>
-<a href="#numes"><img src="https://img.shields.io/badge/proxy-per--session%20Python-6f42c1?style=flat-square" alt="Per-session translation proxy"></a>
-<a href="https://numes.ai/dashboard/keys"><img src="https://img.shields.io/badge/Numes-get%20a%20key-5865F2?style=flat-square" alt="Get a Numes key"></a>
+<a href="#cantrust"><img src="https://img.shields.io/badge/CanTrust-one%20key-2f81f7?style=flat-square" alt="CanTrust"></a>
+<a href="#cantrust"><img src="https://img.shields.io/badge/proxy-per--session%20Python-6f42c1?style=flat-square" alt="Per-session translation proxy"></a>
+<a href="#cantrust"><img src="https://img.shields.io/badge/tools-prompt--emulated-d29922?style=flat-square" alt="Prompt-emulated tool calling"></a>
+<a href="https://cantrustai.xyz/dashboard/"><img src="https://img.shields.io/badge/CanTrust-get%20a%20key-5865F2?style=flat-square" alt="Get a CanTrust key"></a>
 </p>
 
 <img src="screenshots/screenshot-1-zim-claude.png" alt="zim-claude running in a terminal" width="620">
@@ -32,55 +33,62 @@ zim-claude mcp list                         # any claude subcommand works
 zim-claude mcp add demo -- npx -y some-mcp  # arguments pass through untouched
 ```
 
-The one wrinkle is the protocol. **Numes speaks the OpenAI Chat Completions API;
-Claude Code speaks only the Anthropic Messages API.** Numes deliberately has no
-`/v1/messages` route, so pointing `ANTHROPIC_BASE_URL` at Numes gives a 404 on every
-turn. `zim-claude` therefore starts a small local translation proxy for the session,
-points one `claude` process at it, and stops it when the session ends:
+The one wrinkle is the protocol. **CanTrust speaks the OpenAI Chat Completions API;
+Claude Code speaks only the Anthropic Messages API.** CanTrust has no `/v1/messages`
+route, so pointing `ANTHROPIC_BASE_URL` at it gives a 404 on every turn. `zim-claude`
+therefore starts a small local translation proxy for the session, points one `claude`
+process at it, and stops it when the session ends:
 
 ```
-  Claude Code  ──Anthropic Messages──▶  zim-claude-numes-proxy  ──Chat Completions──▶  Numes  ──▶  the model you picked
-   zim-claude                           (127.0.0.1, per session)                        (one key)
+  Claude Code  ──Anthropic Messages──▶  zim-claude-cantrust-proxy  ──Chat Completions──▶  CanTrust  ──▶  the model you picked
+   zim-claude                           (127.0.0.1, per session)                            (one key)
 ```
+
+The second wrinkle is bigger, and it is the reason this proxy is not a copy of the
+Numes one: **CanTrust's gateway is text-only and has no tool calling at all.** It
+rejects `role: "tool"` outright, silently strips `tool_calls` from responses while still
+reporting `finish_reason: "tool_calls"`, and refuses content arrays, `null` content and
+empty content. Claude Code is entirely tool-driven, so the proxy **emulates the tool
+loop in the prompt**: tool schemas go into the system prompt, the model is asked to
+answer with a fenced `tool_call` block, and the proxy parses that back into a real
+Anthropic `tool_use`. Claude Code cannot tell the difference.
 
 There is no system-wide daemon, no config file and no shell-profile mutation. The
 proxy is a child of the wrapper, listens on loopback only, and is killed when `claude`
 exits. A plain `claude` in another terminal is untouched.
 
-## Numes
+## CanTrust
 
-[Numes](https://numes.ai) is a marketplace for AI inference: independent providers
-serve the models, and you call all of them through one OpenAI-compatible endpoint with
-one key. Pricing is per token and charged against a prepaid balance in the key's chosen
-currency (USD or BTC).
+[CanTrust](https://cantrustai.xyz) is an inference gateway: one OpenAI-compatible
+endpoint in front of many upstream providers, one key, priced per million tokens. The
+catalogue currently lists **33 models — 26 text and 7 image**, of which **8 are on the
+free tier**.
 
-Not every model is paid. The catalogue currently lists **six genuinely free,
-tool-capable models** — `$0` input and `$0` output:
+The free text models, as the catalogue reports them:
 
-| Model id | Name | Context |
-|---|---|---|
-| `deepseek/deepseek-v4.1-flash` | DeepSeek V4.1 Flash | 1M |
-| `moonshotai/kimi-k3.1-pro` | Kimi K3.1 Pro | 1M |
-| `nvidia/nemotron-3-ultra-550b-a55b` | Nemotron 3 Ultra | 200k |
-| `dealignai/deepseek-v4.1-flash-uncensored-fp8` | DeepSeek V4.1 Flash Uncensored FP8 | 1M |
-| `dealignai/glm-5.3-flash-uncensored-fp8` | GLM 5.3 Flash Uncensored FP8 | 1M |
-| `dealignai/glm-5.3-uncensored-fp8` | GLM 5.3 Uncensored FP8 | 1M |
+| Model id | Name | Context | Max output |
+|---|---|---|---|
+| `deepseek/deepseek-v4.1-flash` | DeepSeek V4.1 Flash | 1M | 943k |
+| `z-ai/glm-5.3-flash` | GLM 5.3 Flash | 1M | 943k |
+| `anthropic/claude-haiku-5.5` | Claude Haiku 5.5 | 1M | 128k |
+| `openai/gpt-6-luna` | GPT-6 Luna | 1.05M | 128k |
+| `xiaomi/mimo-v2.6-flash` | MiMo V2.6 Flash | 1M | 131k |
+| `tencent/hy3` | Hy3 | 262k | 128k |
 
-The model picker prints each model's price beside its name and lists free models first,
-so the distinction is visible rather than implied. It defaults to the free DeepSeek
-V4.1 Flash. `ZIM_CLAUDE_FREE_ONLY=1` narrows the list to those $0 models.
+The picker prints each model's **tier** beside its name and lists free models first, so
+the distinction is visible rather than implied. It defaults to the free DeepSeek V4.1
+Flash. `ZIM_CLAUDE_FREE_ONLY=1` narrows the list to the free tier.
 
-"Free" here means a `$0` token price, not an unlimited account: paid models draw down
-the key's balance, and the picker prints the remaining budget from `GET /key` above the
-list. If the balance is exhausted, paid models fail with a 402 while free models keep
-working.
+"Free" here means the free tier — subsidised to a fraction of a credit per message, not
+an unlimited account. Paid models draw down the balance. There is no per-key budget
+route that accepts an inference key (see below), so the picker shows the tier and the
+per-million price rather than a balance figure.
 
-### Get a Numes key
+### Get a CanTrust key
 
-1. Create one at [numes.ai/dashboard/keys](https://numes.ai/dashboard/keys). Pick its
-   currency (USD or BTC) — it cannot be changed later.
+1. Create one at [cantrustai.xyz/dashboard](https://cantrustai.xyz/dashboard/).
 2. Either paste it at the first prompt — it is cached at
-   `~/.local/share/zim-claude/numes.key` (mode 600) — or export `NUMES_API_KEY=sk-…`
+   `~/.local/share/zim-claude/cantrust.key` (mode 600) — or export `CANTRUST_API_KEY=ctai_…`
    and keep it in your shell profile.
 3. Pin a model with `ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash` to skip the picker.
 
@@ -89,54 +97,68 @@ the environment is never written to disk.
 
 ### What a run actually does
 
-Seven steps, in order. Each one exists because of a specific thing Numes does
+Seven steps, in order. Each one exists because of a specific thing CanTrust does
 differently from Anthropic, and each is worth knowing when something goes wrong.
 
-**1. The API root is `https://api.numes.ai/api/v1`.**
+**1. The API root is `https://api.cantrustai.xyz/v1`.**
 
-Chat lives at `/chat/completions`; key metadata at `/key`; the catalogue at `/models`.
-There is no Anthropic Messages route. That is why the wrapper starts the translation
-proxy rather than exporting the upstream URL directly.
+Chat lives at `/v1/chat/completions`. There is no Anthropic Messages route. That is why
+the wrapper starts the translation proxy rather than exporting the upstream URL
+directly.
 
-**2. The key is validated against `/key`, not `/models`.**
+**2. The key is validated with a real inference call, not a metadata route.**
 
-`/key` is the credential probe: it answers `401` for a bad key and `200` for a good one,
-and it carries the key's limit, remaining balance and usage. The catalogue is a second
-request because it is a different thing — `/key` carries the budget, `/models` carries
-the lineup. (`/credits` exists too, but it requires a *management* key, not an inference
-key.)
+This is the least obvious step, and the one that would silently break a naive port.
+CanTrust's metadata routes — `/api/me`, `/api/keys`, `/api/credits/balance`,
+`/api/tokens/cc-balance` — answer **`401 Invalid or expired token` even for a key that
+works perfectly** on `/v1/chat/completions`. Probing one of them would reject every
+valid key. So the wrapper sends one real request: `max_tokens: 1`, on the default free
+model, and reads the status.
 
-**3. The catalogue is filtered to models that can drive Claude Code.**
+That also makes the failure modes precise:
 
-The wrapper fetches
-`/models?output_modalities=text&supported_parameters=tools&sort=pricing-low-to-high`.
-Claude Code is entirely tool-driven: a model without tool calling can answer prose but
-cannot read files, run commands or edit code. Filtering on `tools` keeps unusable rows
-out of the picker; sorting by price puts the free models at the top. If a key can see no
-tool-capable model, the wrapper retries unfiltered and warns.
+| Status | Meaning | What the wrapper says |
+|---|---|---|
+| `200` | key works | proceeds |
+| `401` / `403` | key is bad | names the dashboard, re-asks up to 3 times if typed |
+| `402` | **key is fine, account is out of credit** | says so — rotating the key would be the wrong fix |
+| `429` | rate-limited (60 req/min) | says so, and the limit |
+| `000` | unreachable | names the host |
+
+**3. The catalogue is fetched from the bare host, without a key.**
+
+`GET https://api.cantrustai.xyz/api/models` is **public** — no auth, no key. It is not
+under `/v1`, which is why the wrapper carries a separate `ZIM_CLAUDE_CATALOG_URL`. The
+response is a `{"models": [...]}` object, and each entry carries its own `tier`
+(`free`/`paid`), `contextLength`, `maxCompletionTokens` and per-million `pricing`.
+
+The wrapper keeps only `kind: "text"` entries that are `listed: true`. The catalogue
+also advertises **image models**, which Claude Code cannot drive, and a few unlisted
+ones. A catalogue failure is not fatal: the key has already been proven to work, so the
+wrapper warns and falls back to the default model rather than refusing to start.
 
 **4. A model is chosen, and the choice is remembered.**
 
-The picker shows the model id, display name, price and context length, and defaults to
-last session's model when the catalogue still lists it. A fresh install starts on
+The picker shows the model id, display name, tier/price and context length, and defaults
+to last session's model when the catalogue still lists it. A fresh install starts on
 `deepseek/deepseek-v4.1-flash`. `ZIM_CLAUDE_MODEL` skips the picker entirely, which is
-what a script wants.
+what a script wants. A one-item catalogue is taken directly rather than shown as a menu.
 
 **5. A session settings file puts every model in `/model`.**
 
-Claude Code's built-in `/model` list knows nothing about Numes' ids. The wrapper writes
-a `modelPicker` file and passes it with `--settings`, so `/model` lists **every model in
-the catalogue** under its real name, for that session only.
+Claude Code's built-in `/model` list knows nothing about CanTrust's ids. The wrapper
+writes a `modelPicker` file and passes it with `--settings`, so `/model` lists **every
+text model in the catalogue** under its real name, for that session only.
 
 **6. The local proxy starts on a free loopback port.**
 
 It is
-[`scripts/zim-claude-numes-proxy`](scripts/zim-claude-numes-proxy), a stdlib-only Python
-program. It translates system prompts, user/assistant turns, images, `tool_use` /
+[`scripts/zim-claude-cantrust-proxy`](scripts/zim-claude-cantrust-proxy), a stdlib-only
+Python program. It translates system prompts, user/assistant turns, `tool_use` /
 `tool_result` blocks, tool schemas, `tool_choice`, `max_tokens`, sampling parameters and
-streaming SSE. Tool calls are native: Numes supports them, so there is no prompt-emulated
-tool protocol to drift. The wrapper reads the port from a private file, health-checks it,
-and passes `--parent-pid` so the proxy exits if the wrapper is killed.
+streaming SSE — and, because the gateway has no tool calling, it **emulates the tool
+loop**. The wrapper reads the port from a private file, health-checks it, and passes
+`--parent-pid` so the proxy exits if the wrapper is killed.
 
 **7. `claude` runs with `ANTHROPIC_*` scoped to that process, then the proxy stops.**
 
@@ -144,29 +166,80 @@ Nothing is written to your shell profile, and nothing is exported globally. When
 `claude` exits its status is passed through unchanged, the proxy is stopped and the
 port file is removed.
 
+### How the tool loop is emulated
+
+This is the part that makes CanTrust usable with Claude Code at all, so it is worth
+understanding.
+
+The gateway's own words, when you send it a tool message:
+
+```json
+{"error":{"message":"messages[2].role must be one of system, user, assistant
+ (tool calling is not supported)","type":"invalid_request","code":400}}
+```
+
+And when you send it `tools`, it accepts the field, then returns
+`finish_reason: "tool_calls"` with **no `tool_calls` in the message** — an empty turn.
+It also refuses `content: null`, refuses content arrays (`"multimodal content is not
+supported"`), and refuses an empty content string.
+
+So the proxy does what a text-only gateway requires:
+
+1. **Tool schemas go into the system prompt**, as a written contract with the exact
+   fence syntax and every tool's `input_schema` verbatim.
+2. **The model answers with a fenced block:**
+
+   ````
+   ```tool_call
+   {"name": "Bash", "arguments": {"command": "ls -la"}}
+   ```
+   ````
+
+3. **The proxy parses that back into a real Anthropic `tool_use` block**, with a
+   generated `toolu_…` id, and reports `stop_reason: "tool_use"`.
+4. **Tool results are rendered back** as `tool_result` blocks in the next turn, so the
+   model sees what its call returned.
+
+Two call syntaxes are accepted, because models drift: the fenced form above, and
+Anthropic's native XML form (`<tool_calls><invoke name="…">`), which several models emit
+unprompted. Both are parsed; both are stripped from the prose.
+
+**Streaming is the hard part.** Claude Code would print a fence as text and never run
+the tool, so the proxy's splitter holds back any tail that could still become a fence
+opener — a lone backtick, ```` ```tool ````, `<tool_` — and only emits text once it
+cannot be part of a call. A fence split across chunks, or arriving one character at a
+time, is still caught. A stream that dies mid-fence falls back to text rather than
+swallowing the turn.
+
+The trade-off is honest: emulated tool calling is less reliable than native. It depends
+on the model following the protocol, and a weak model occasionally narrates a call
+instead of making one. In testing, all six free models followed it, including parallel
+calls in a single reply. If a model drifts, pick another with `/model`.
+
 ### Switching models with `/model`
 
 `/model` inside Claude Code lists Claude Code's built-in lineup, which knows nothing
-about Numes' ids. `zim-claude` fixes that by writing a `modelPicker` settings file and
-passing it with `--settings`, so `/model` lists every Numes model under its real name:
+about CanTrust's ids. `zim-claude` fixes that by writing a `modelPicker` settings file
+and passing it with `--settings`, so `/model` lists every CanTrust model under its real
+name:
 
 ```
 /model
-  → DeepSeek V4.1 Flash, Kimi K3.1 Pro, GPT-6 Luna, Claude Opus 5.5,
-    Gemini 4 Argon, Mistral Nemo, …
+  → DeepSeek V4.1 Flash, GLM 5.3 Flash, Claude Haiku 5.5, GPT-6 Luna,
+    MiMo V2.6 Flash, Hy3, Claude Sonnet 5.5, Kimi K3, Gemini 3.8 Flash, …
 ```
 
 Four details worth knowing:
 
 * **Nothing is written to `~/.claude/settings.json`.** These models only exist while
-  routed through Numes, so a plain `claude` in another terminal must not inherit them.
+  routed through CanTrust, so a plain `claude` in another terminal must not inherit them.
   The file lives at `~/.local/share/zim-claude/claude-settings.json`.
 * **Your own `--settings` wins.** If you pass one, the wrapper steps aside and says so.
 * **`ZIM_CLAUDE_NO_PICKER=1`** turns the whole thing off — including on a machine that
   has already run once and left a settings file behind.
-* **The proxy honours the id.** A `/model` pick containing `/` (every Numes id) is sent
-  upstream as-is. Anthropic tier names Claude Code invents for background calls are
-  mapped to the session's model, because Numes has no such ids.
+* **The proxy honours the id.** A `/model` pick containing `/` (every CanTrust id) is
+  sent upstream as-is. Anthropic tier names Claude Code invents for background calls are
+  mapped to the session's model, because CanTrust has no such ids.
 
 Claude Code's own gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`) is
 *not* used, deliberately: it keeps only ids containing `claude` or `anthropic`, which
@@ -177,14 +250,13 @@ would hide every non-Claude model — most of the catalogue.
 This is the least obvious part of the integration, and getting it wrong is silent until
 a long session dies.
 
-Claude Code ships a catalog of the models it knows. Every Numes id — including
-`anthropic/claude-opus-5.5`, which is not the id Claude Code knows — is **not in that
+Claude Code ships a catalog of the models it knows. Every CanTrust id — including
+`anthropic/claude-sonnet-5.5`, which is not the id Claude Code knows — is **not in that
 catalog**. For an unknown model Claude Code does not refuse to run; it guesses, and its
-guess is a **1M-token window**. Several Numes models are **128k** or **200k**. That
-guess is too generous, and the consequence is not cosmetic: auto-compact waits for 1M
-tokens of history before it fires, so the request hits the model's real limit and
-**400s on length long before compaction ever runs**. The session dies instead of
-compacting.
+guess is a **1M-token window**. Some CanTrust models are **262k**. That guess is too
+generous, and the consequence is not cosmetic: auto-compact waits for 1M tokens of
+history before it fires, so the request hits the model's real limit and **fails on
+length long before compaction ever runs**. The session dies instead of compacting.
 
 On top of that, every run printed a warning:
 
@@ -204,11 +276,11 @@ enough**:
 So the wrapper does both. Every row gets `"behavesAs": "claude-sonnet-4-5"` — a stable
 id, and the closest match for a general tool-calling model — and
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is set to the **catalog's own `context_length`** for
-the model you picked, not to a number hardcoded in the wrapper. If Numes changes a
+the model you picked, not to a number hardcoded in the wrapper. If CanTrust changes a
 model's window, the wrapper follows it on the next run.
 
 Claude Code caps the value it accepts at 1,000,000 and warns above it, so the wrapper
-clamps a larger catalogue figure (some Numes models advertise 1,048,576) to 1M. Only
+clamps a larger catalogue figure (some CanTrust models advertise 1,048,576) to 1M. Only
 the last 48k of those models goes unused, and the session stays quiet.
 
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is *not* the lever here, though it looks like one. It
@@ -227,23 +299,24 @@ $ zim-claude -p "/context"
 ### The default model
 
 A fresh install starts on **DeepSeek V4.1 Flash** (`deepseek/deepseek-v4.1-flash`) — a
-free, tool-capable 1M-context entry. It is a speed and cost choice: the model is `$0` in
-and `$0` out. For heavier agentic work, `/model` to `anthropic/claude-sonnet-5.5` or
-`anthropic/claude-opus-5.5`, which draw on the account balance.
+free-tier, 1M-context entry, and the model that followed the emulated tool protocol most
+reliably in testing. For heavier agentic work, `/model` to `anthropic/claude-sonnet-5.5`
+or `anthropic/claude-opus-5.5`, which draw on the account balance.
 
 ### Keys from other providers are refused
 
 A key from a provider this package no longer routes to cannot work, and sending it to
-Numes would read as "your key is broken". The wrapper names the real reason instead:
+CanTrust would read as "your key is broken". The wrapper names the real reason instead:
 
 | Situation | What happens |
 |---|---|
 | `ZIM_CLAUDE_API_KEY` holds a `coa_…` key | refused — Coarena is no longer a route |
 | `ZIM_CLAUDE_API_KEY` holds a `tj_…` key | refused — Token Juice is not a route |
 | `ZIM_CLAUDE_API_KEY` holds a `thk_…` key | refused — TokenHarbor is not a route |
+| `ZIM_CLAUDE_API_KEY` holds an `sk-ant-…` key | refused — that is an Anthropic key |
 | `ZIM_CLAUDE_BASE_URL` names any of them | refused, with the reason |
 | No key anywhere, terminal available | prompts once, then caches it |
-| No key anywhere, no terminal | exits 2 and names `NUMES_API_KEY` |
+| No key anywhere, no terminal | exits 2 and names `CANTRUST_API_KEY` |
 
 The old shared Token Juice key still sits in `config/token`, kept as a marker so nobody
 goes looking for it — but **nothing loads it any more**: not the installer, not the
@@ -253,7 +326,7 @@ wrapper, not the Windows port. `tests/run-tests.sh` fails if a loader comes back
 
 `install.sh` still installs the LiteLLM proxy and its `~/tokenjuice/` config, because
 other harnesses on the machine may use it. `zim-claude` itself does not touch it: the
-Numes route goes through the bundled Python proxy, and the wrapper never reads
+CanTrust route goes through the bundled Python proxy, and the wrapper never reads
 `~/tokenjuice/`.
 
 ---
@@ -279,10 +352,10 @@ win-install.bat</code></pre>
 
 That's it. Open a new terminal and run `zim-claude`.
 
-The installer does not ask for a Numes key — it installs the command and the translation
+The installer does not ask for a CanTrust key — it installs the command and the translation
 proxy, records the checkout for auto-update, and leaves `~/tokenjuice/` exactly as it
 found it. Run `zim-claude` and it asks for a key once, then caches it (see
-[Numes](#numes)).
+[CanTrust](#cantrust)).
 
 If you want the optional LiteLLM proxy route for another harness on the machine, pass a
 key in:
@@ -295,9 +368,9 @@ ZIM_CLAUDE_TOKEN=tj_… ./install.sh
 
 | Installer | Platform | What it sets up | Run it with |
 |---|---|---|---|
-| `install.sh` | Linux · macOS · WSL | the `zim-claude` command (Numes) + the optional CLI proxy | `./install.sh` |
-| `windows\win-install.bat` | Windows | `zim-claude` (Numes), plus the optional CLI proxy *and* the `:4002` desktop gateway | `win-install.bat` |
-| `claude-desktop-integration/install.sh` | Linux · macOS | the `:4002` gateway only (Token Juice, not Numes) | `cd claude-desktop-integration && ./install.sh` |
+| `install.sh` | Linux · macOS · WSL | the `zim-claude` command (CanTrust) + the optional CLI proxy | `./install.sh` |
+| `windows\win-install.bat` | Windows | `zim-claude` (CanTrust), plus the optional CLI proxy *and* the `:4002` desktop gateway | `win-install.bat` |
+| `claude-desktop-integration/install.sh` | Linux · macOS | the `:4002` gateway only (Token Juice, not CanTrust) | `cd claude-desktop-integration && ./install.sh` |
 
 You normally only need the first one for your platform. The third exists for people who
 want the Claude Desktop gateway without the CLI side.
@@ -317,11 +390,11 @@ anything missing. **Nothing is installed without you answering `y`.**
 | Tool | If missing |
 |---|---|
 | `bash`, `curl`, `base64` | required — the installer reports and exits |
-| `python3` 3.8+ | required for the Numes translation proxy — the installer reports the platform's install command |
+| `python3` 3.8+ | required for the CanTrust translation proxy — the installer reports the platform's install command |
 | Claude Code (`claude`) | offers `curl -fsSL https://claude.ai/install.sh \| bash` |
 | `litellm` | offers to build a private virtualenv containing it |
 
-**Python is part of the Numes route, not an optional extra.** Claude Code itself does
+**Python is part of the CanTrust route, not an optional extra.** Claude Code itself does
 not need Python; the translation proxy does. On a machine without Python the CLI cannot
 complete a turn, so the installer treats a missing `python3` as a failed prerequisite
 rather than a note. Windows requires Python 3.10+ (the installer offers
@@ -341,7 +414,7 @@ detects sudo, so running it under sudo would guarantee failure.
 <details>
 <summary><b>If <code>python3</code> has no <code>pip</code> or no <code>venv</code></b></summary>
 
-Neither is needed for the Numes proxy: it is stdlib-only, so the interpreter alone is
+Neither is needed for the CanTrust proxy: it is stdlib-only, so the interpreter alone is
 enough. The LiteLLM proxy still needs a venv, and `python3 -m venv` bootstraps its own
 `pip` from `ensurepip`, so a Python with no system pip still builds it — this is the
 default on Arch, where `python` ships without pip. The old advice here
@@ -381,16 +454,16 @@ directory to `PATH`.)
 | Path | Purpose |
 |---|---|
 | `~/.local/bin/zim-claude` | the command |
-| `~/.local/bin/zim-claude-numes-proxy` | the per-session Anthropic ↔ OpenAI translation proxy |
+| `~/.local/bin/zim-claude-cantrust-proxy` | the per-session Anthropic ↔ OpenAI translation proxy, with prompt-emulated tools |
 | `~/.local/bin/zim-claude-update.sh` | background self-updater (also runnable by hand) |
 | `~/.local/bin/start-litellm.sh` | optional proxy manager: `start`/`stop`/`restart`/`status`/`logs` |
 | `~/tokenjuice/source` | the optional LiteLLM proxy's env profile — Token Juice key + base URL + model (mode 600); only written when you pass `ZIM_CLAUDE_TOKEN` |
 | `~/tokenjuice/litellm-config.yaml` | LiteLLM proxy config: which model name maps to which upstream |
 | `~/.local/share/zim-claude/venv/` | the optional proxy's private virtualenv (litellm + uvloop) |
-| `~/.local/share/zim-claude/numes.key` | your Numes key, cached after the first prompt (mode 600) |
+| `~/.local/share/zim-claude/cantrust.key` | your CanTrust key, cached after the first prompt (mode 600) |
 | `~/.local/share/zim-claude/claude-settings.json` | the `modelPicker` file that puts the whole catalogue in `/model` (mode 600) |
 | `~/.local/share/zim-claude/last-model` | the model you picked last time — the picker's default |
-| `~/.local/share/zim-claude/numes-proxy.log` | what the translation proxy said (rotated at 256 KB) |
+| `~/.local/share/zim-claude/cantrust-proxy.log` | what the translation proxy said (rotated at 256 KB) |
 | `~/.local/share/zim-claude/update.conf` | which checkout and branch the updater tracks |
 | `~/.local/share/zim-claude/update.log` | what the updater did, last few hundred KB |
 | `~/.local/share/zim-claude/` | install state + backups (mode 700) |
@@ -445,7 +518,7 @@ it is skipped and the installer says so — the CLI half still installs. Re-run
 `--uninstall` removes the files it installed, but **only if you haven't edited them**,
 and never touches `~/tokenjuice/` — neither the profile nor the model config. It removes
 the proxy virtualenv too — but only one this installer built; a venv you made yourself
-is left in place. Your cached Numes key and `/model` settings are yours and stay put.
+is left in place. Your cached CanTrust key and `/model` settings are yours and stay put.
 
 **The credential never comes from the repo.** `~/tokenjuice/` is shared with other
 harnesses on the machine, so an existing profile and an existing model config are used
@@ -533,17 +606,17 @@ updated, already current, dirty, diverged, fetch failed — is a line there.
 Windows gets its own installer under `windows/`. It is **native** — no WSL, no Git Bash,
 no Node, and no Administrator rights.
 
-`zim-claude` routes to Numes here too. The same Python translation proxy is installed
-beside the wrapper (`zim-claude-numes-proxy.py`), so **Python 3.10+ is required** for the
+`zim-claude` routes to CanTrust here too. The same Python translation proxy is installed
+beside the wrapper (`zim-claude-cantrust-proxy.py`), so **Python 3.10+ is required** for the
 CLI. The optional LiteLLM proxies below are separate; one installer sets up **both** of
 them because on Windows they are usually wanted together:
 
-| | CLI (Numes) | Optional LiteLLM proxies |
+| | CLI (CanTrust) | Optional LiteLLM proxies |
 |---|---|---|
-| Route | `claude` → local Python proxy → `api.numes.ai` | `:4000` CLI, `:4002` Claude Desktop |
+| Route | `claude` → local Python proxy → `api.cantrustai.xyz` | `:4000` CLI, `:4002` Claude Desktop |
 | Config | `%USERPROFILE%\.local\share\zim-claude\` | `%USERPROFILE%\tokenjuice\litellm-config*.yaml` |
-| Credential | `%USERPROFILE%\.local\share\zim-claude\numes.key` | `%USERPROFILE%\tokenjuice\source` |
-| Log | `...\numes-proxy.log` | `...\logs\cli.log`, `...\logs\desktop.log` |
+| Credential | `%USERPROFILE%\.local\share\zim-claude\cantrust.key` | `%USERPROFILE%\tokenjuice\source` |
+| Log | `...\cantrust-proxy.log` | `...\logs\cli.log`, `...\logs\desktop.log` |
 
 It installs the same `zim-claude` command you get on Linux, into
 `%USERPROFILE%\.local\bin`:
@@ -598,7 +671,7 @@ execution policy blocks it anyway). `start-proxies.cmd` is what makes the plain
 command work: it passes `-ExecutionPolicy Bypass` for that one invocation, so your
 machine's policy is untouched. Every `.ps1` here has such a shim for the same reason.
 
-You normally never need these: on Windows too, `zim-claude` itself talks to Numes and
+You normally never need these: on Windows too, `zim-claude` itself talks to CanTrust and
 never starts or health-checks these proxies. They are the optional LiteLLM route.
 
 Windows gets the same auto-update as Linux: `zim-claude` starts
@@ -612,7 +685,7 @@ to disable it.
 
 | Tool | If missing |
 |---|---|
-| Python 3.10+ | required for the Numes translation proxy; offers `winget install Python.Python.3.12` |
+| Python 3.10+ | required for the CanTrust translation proxy; offers `winget install Python.Python.3.12` |
 | `litellm` | offers `python -m pip install --user "litellm[proxy]"` (optional route only) |
 | Claude Code | offers Anthropic's native installer, `irm https://claude.ai/install.ps1 \| iex` |
 
@@ -626,7 +699,7 @@ is optional — Claude Code only needs it for its Bash tool.
 
 ## Claude Desktop — the `zim` gateway
 
-> **This is the optional Token Juice route, not the Numes CLI route.** It is separate
+> **This is the optional Token Juice route, not the CanTrust CLI route.** It is separate
 > from `zim-claude`: its own port, config, log and PID file. The CLI proxy below steers
 > **Claude Code**; Claude Desktop is a different app and ignores those environment
 > variables.
@@ -740,7 +813,7 @@ Windows, use the in-app dialog above.
 
 ## The LiteLLM proxy (optional)
 
-This is **not** what `zim-claude` uses — the Numes route goes through the bundled Python
+This is **not** what `zim-claude` uses — the CanTrust route goes through the bundled Python
 proxy. The LiteLLM proxy is here for other harnesses on the machine, and for anyone
 running a Token Juice key of their own; `install.sh --start` starts it, and
 `start-litellm.sh` manages it:
@@ -773,9 +846,10 @@ through environment variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ZIM_CLAUDE_API_KEY` | (unset) | your Numes key; skips the prompt and is never cached (`NUMES_API_KEY` works too) |
+| `ZIM_CLAUDE_API_KEY` | (unset) | your CanTrust key; skips the prompt and is never cached (`CANTRUST_API_KEY` works too) |
 | `ZIM_CLAUDE_MODEL` | `deepseek/deepseek-v4.1-flash` | pin a model id to skip the picker |
-| `ZIM_CLAUDE_BASE_URL` | `https://api.numes.ai/api/v1` | the API root; naming an old provider is refused |
+| `ZIM_CLAUDE_BASE_URL` | `https://api.cantrustai.xyz/v1` | the API root; naming an old provider is refused |
+| `ZIM_CLAUDE_CATALOG_URL` | `https://api.cantrustai.xyz/api/models` | the public catalogue; it is not under `/v1` |
 | `ZIM_CLAUDE_BIN` | `claude` on `PATH` | which claude to run |
 | `ZIM_CLAUDE_STATE_DIR` | `~/.local/share/zim-claude` | cached key, last pick and the settings file |
 | `ZIM_CLAUDE_NO_PICKER` | `0` | set to `1` to leave `/model` alone (and stop passing `--settings`) |
@@ -794,14 +868,14 @@ file, `behavesAs` on each row. See
 Scripted use — no prompts at all:
 
 ```bash
-NUMES_API_KEY=sk-… ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash \
+CANTRUST_API_KEY=ctai_… ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash \
   zim-claude -p "explain this function"
 ```
 
 With `ZIM_CLAUDE_FREE_ONLY=1`:
 
 ```bash
-NUMES_API_KEY=sk-… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
+CANTRUST_API_KEY=ctai_… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
 ```
 
 <details>
@@ -827,47 +901,48 @@ NUMES_API_KEY=sk-… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
 
 ## Troubleshooting
 
-**It asks for a Numes API key.**
+**It asks for a CanTrust API key.**
 That is the first-run prompt. Paste a key from
-[numes.ai/dashboard/keys](https://numes.ai/dashboard/keys) and it is cached at
-`~/.local/share/zim-claude/numes.key` (mode 600) — you are not asked again.
+[cantrustai.xyz/dashboard](https://cantrustai.xyz/dashboard/) and it is cached at
+`~/.local/share/zim-claude/cantrust.key` (mode 600) — you are not asked again.
 
 **It exits 2 saying there is no terminal to ask on.**
 Prompts need a TTY. In a script, CI or a piped install, say what you want up front:
-`NUMES_API_KEY=sk-… ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash`.
+`CANTRUST_API_KEY=ctai_… ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash`.
 
-**`python3 is required for the Numes translation proxy.`**
-Numes is OpenAI-compatible; Claude Code is Anthropic-only. The translation layer is
+**`python3 is required for the CanTrust translation proxy.`**
+CanTrust is OpenAI-compatible; Claude Code is Anthropic-only. The translation layer is
 Python. Install Python 3.8+ (`sudo apt install python3`, `sudo pacman -S python`,
 `sudo dnf install python3`), or set `ZIM_CLAUDE_PYTHON`.
 
 **`that is a Coarena key (coa_…)` / `that is a Token Juice key (tj_…)`.**
 `ZIM_CLAUDE_API_KEY` (or the cached key) holds a key from a provider this package no
-longer routes to. It cannot work on Numes, so it is refused rather than sent and
-reported as a bad key. Create a Numes key instead.
+longer routes to. It cannot work on CanTrust, so it is refused rather than sent and
+reported as a bad key. Create a CanTrust key instead.
 
-**`Numes rejected ZIM_CLAUDE_API_KEY (HTTP 401)` / `Rotate it at …`.**
-The key is wrong, revoked, or belongs to a different Numes deployment. Create a new one
-at [numes.ai/dashboard/keys](https://numes.ai/dashboard/keys).
+**`CanTrust rejected ZIM_CLAUDE_API_KEY (HTTP 401)` / `Rotate it at …`.**
+The key is wrong or revoked. Create a new one at
+[cantrustai.xyz/dashboard](https://cantrustai.xyz/dashboard/).
 
-**`Numes cannot fund this request: the account is on a funding hold.`**
-A 402 from Numes. Add credits at [numes.ai/dashboard/billing](https://numes.ai/dashboard/billing),
+**`this CanTrust key is valid but the account has no credit left.`**
+A 402 from CanTrust. The key is fine — the balance is not. Top up at
+[cantrustai.xyz/dashboard](https://cantrustai.xyz/dashboard/),
 or choose a free model (`ZIM_CLAUDE_FREE_ONLY=1`).
 
-**`no Numes endpoint could serve this model with the requested features.`**
+**`CanTrust does not serve that model id.`**
 A 503. The model may be unavailable, or the endpoint may not support tool calling. Pick
 another tool-capable model from the picker; the catalogue moves.
 
 **The translation proxy did not start.**
-The wrapper prints the tail of `~/.local/share/zim-claude/numes-proxy.log`. The usual
+The wrapper prints the tail of `~/.local/share/zim-claude/cantrust-proxy.log`. The usual
 causes are a missing/too-old Python, a missing proxy file after an upgrade (re-run
 `./install.sh`), or a port problem. Run the proxy by hand to see its stderr:
 
 ```bash
-python3 ~/.local/bin/zim-claude-numes-proxy --port 0 --upstream https://api.numes.ai/api/v1
+python3 ~/.local/bin/zim-claude-cantrust-proxy --port 0 --upstream https://api.cantrustai.xyz/v1
 ```
 
-**`/model` does not list the Numes models.**
+**`/model` does not list the CanTrust models.**
 Either you passed your own `--settings` (the wrapper steps aside and says so), or
 `ZIM_CLAUDE_NO_PICKER=1` is set. Check
 `~/.local/share/zim-claude/claude-settings.json` exists and is valid JSON.
@@ -940,7 +1015,7 @@ enforces.
 
 **Desktop picker is empty / model missing.**
 Confirm `verify.sh` shows a `claude*` id from `/v1/models`. A non-claude name is silently
-dropped by the app. This is the Token Juice gateway, not the Numes CLI.
+dropped by the app. This is the Token Juice gateway, not the CanTrust CLI.
 
 **Desktop requests fail with 400.**
 The upstream rejected Anthropic-only fields — ensure `drop_params: true` is on the model
@@ -956,20 +1031,25 @@ odd message.
 
 ## Notes for maintainers
 
-**The translation proxy is load-bearing, not a convenience.** Numes has no
+**The translation proxy is load-bearing, not a convenience.** CanTrust has no
 `/v1/messages` route (it answers 404), so there is no direct `ANTHROPIC_BASE_URL` that
-works. `scripts/zim-claude-numes-proxy` must translate messages, tools, tool results,
+works. `scripts/zim-claude-cantrust-proxy` must translate messages, tools, tool results,
 streaming SSE, errors and usage. The unit/integration tests in
-`tests/test-numes-proxy.py` cover each direction; run them directly with
-`python3 tests/test-numes-proxy.py`.
+`tests/test-cantrust-proxy.py` cover each direction; run them directly with
+`python3 tests/test-cantrust-proxy.py`.
 
-**Tool calls are native.** Numes supports `tools` and emits `tool_calls`, so the proxy
-must not fall back to prompt-emulated tool markup. Claude Code is entirely tool-driven;
-a model that cannot call tools cannot drive it. The catalogue query filters on
-`supported_parameters=tools` for exactly that reason.
+**Tool calls are emulated, not native.** CanTrust rejects `role: "tool"` and strips
+`tool_calls` from responses, so the proxy renders the tool schemas into the system
+prompt, parses a fenced `tool_call` block back into a real `tool_use`, and holds fences
+out of the text stream. The splitter is the delicate part, so it is tested hardest:
+a fence split across chunks, a fence arriving one character at a time, a truncated
+fence, and a backtick that never becomes a fence. Claude Code is entirely tool-driven;
+a model that cannot follow the protocol cannot drive it, which is why the picker
+defaults to the model that followed it most reliably.
 
-**Prices are decimal strings, per token.** The picker multiplies by 1,000,000 for
-display. Do not convert them to floating point and back when displaying the free/paid
+**Prices are per million tokens, and the tier is authoritative.** The catalogue's
+`tier` field (`free`/`paid`) is what the picker shows first; the price is secondary.
+Do not convert the prices to floating point and back when displaying the free/paid
 distinction: `0` in both fields is the only definition of "free", and rounding a tiny
 paid price to `$0.00` would lie.
 
@@ -987,7 +1067,7 @@ that still *looks* healthy, which is why `tests/run-tests.sh` asserts them by na
   model's provider was `anthropic`. The optional proxy registers its models as
   `openai/*`, so the one route Claude Code used returned **500** while
   `/v1/chat/completions` kept working — the proxy looked fine and every request failed.
-  (The Numes proxy is separate and does not use litellm.)
+  (The CanTrust proxy is separate and does not use litellm.)
 - **`uvloop>=0.22.1`** — litellm hardcodes uvicorn's event loop to uvloop on Linux
   (`litellm/proxy/proxy_cli.py`; no flag or env var overrides it). uvloop below 0.22
   imports `BaseDefaultEventLoopPolicy`, which **Python 3.14 removed**, so the proxy dies
@@ -995,7 +1075,7 @@ that still *looks* healthy, which is why `tests/run-tests.sh` asserts them by na
 
 **The LiteLLM venv is separate from anything else on purpose.** `litellm[proxy]` requires
 `rich<14.0`, while `textual` 8.x requires `rich>=14.2` — an environment holding both
-cannot resolve at all. Keep the Numes proxy stdlib-only so it never joins that venv.
+cannot resolve at all. Keep the CanTrust proxy stdlib-only so it never joins that venv.
 
 **A venv is built on the target machine, never shipped.** `pyvenv.cfg`, the `bin/python`
 symlink and every console-script shebang bake in absolute paths and one exact base
@@ -1026,9 +1106,9 @@ shipped key and fails the suite if any other `tj_…`/`lfu_…`/`thk_…` key ap
 tracked file, so an accidental paste is caught before it is committed rather than after
 it is pushed.
 
-**The Numes key is not shipped and must never be.** It is cached at
-`~/.local/share/zim-claude/numes.key` (mode 600) and only read from there or from
-`NUMES_API_KEY` / `ZIM_CLAUDE_API_KEY`. The repository's tests run against a stub key and
+**The CanTrust key is not shipped and must never be.** It is cached at
+`~/.local/share/zim-claude/cantrust.key` (mode 600) and only read from there or from
+`CANTRUST_API_KEY` / `ZIM_CLAUDE_API_KEY`. The repository's tests run against a stub key and
 a fake upstream.
 
 **Line endings are pinned in `.gitattributes`.** Git for Windows defaults to
@@ -1049,11 +1129,11 @@ one is caught by `tests/run-tests.sh`.
 
 ```bash
 ./tests/run-tests.sh
-python3 tests/test-numes-proxy.py   # proxy only, faster
+python3 tests/test-cantrust-proxy.py   # proxy only, faster
 ```
 
 Runs everything against a throwaway sandbox `$HOME`; your real config is never touched.
 Covers the installer round-trip, idempotency, secret preservation, the argument
 pass-through matrix (spaces, `--`, empty args, newlines), environment handling, the model
-picker, `/model` settings, fail-closed behaviour, auto-update, and the Anthropic ↔ Numes
+picker, `/model` settings, fail-closed behaviour, auto-update, and the Anthropic ↔ CanTrust
 translation layer (unit and live-loopback integration).

@@ -1,0 +1,1284 @@
+#!/usr/bin/env python3
+"""zim-claude-cantrust-proxy - Anthropic Messages in, CanTrust chat out.
+
+Claude Code speaks the **Anthropic Messages API** (``POST /v1/messages``) and
+nothing else. CanTrust (https://cantrustai.xyz) speaks the **OpenAI Chat
+Completions API** at ``https://api.cantrustai.xyz/v1/chat/completions`` and has
+no Messages route, so this process translates between the two.
+
+It is deliberately small and stdlib-only: the wrapper starts one for the life
+of a session, points Claude Code at it on loopback, and kills it on exit. No
+key is stored here; the key arrives on every request in the ``Authorization``
+header that Claude Code already sends, with ``CANTRUST_API_KEY`` as a fallback
+for hand-driven use.
+
+Why this proxy is not a copy of the Numes one
+---------------------------------------------
+CanTrust's gateway is **text-only**. It rejects native tool calling outright:
+
+    {"error":{"message":"messages[2].role must be one of system, user,
+     assistant (tool calling is not supported)","type":"invalid_request"}}
+
+and it silently *strips* ``tool_calls`` from a response while still reporting
+``finish_reason: "tool_calls"`` -- so a client that trusts the finish reason
+gets an empty turn. It also refuses ``content: null``, refuses content arrays
+("multimodal content is not supported"), and refuses an empty content string.
+
+So the tool loop is **prompt-emulated**: the tool definitions are rendered into
+the system prompt as a protocol, the model is asked to answer with a fenced
+``tool_call`` block, and this proxy parses those blocks back into real
+Anthropic ``tool_use`` content blocks. Tool results are rendered back into the
+conversation as ``tool_result`` blocks. Claude Code cannot tell the difference.
+
+Two call syntaxes are accepted, because models drift:
+
+* the fenced form this proxy asks for::
+
+      ```tool_call
+      {"name": "Bash", "arguments": {"command": "ls"}}
+      ```
+
+* Anthropic's native XML form, which several models emit unprompted::
+
+      <tool_calls><invoke name="Bash"><parameter name="command">ls</parameter>
+      </invoke></tool_calls>
+
+What is translated
+------------------
+* system prompt, user/assistant messages, text blocks
+* ``tool_use`` blocks to emulated calls, and ``tool_result`` blocks back to
+  emulated results, including ids
+* emulated calls back to Anthropic ``tool_use`` blocks, so Claude Code's tool
+  loop works
+* ``max_tokens``, ``temperature``, ``top_p``, ``stop_sequences``, and
+  ``tool_choice`` (as a prompt nudge, since the gateway has no such field)
+* streaming: CanTrust's SSE becomes Anthropic SSE, with prose streamed live and
+  tool blocks flushed at the end of the turn. A fence is never leaked to the
+  client as text -- the splitter holds back a tail that could still become one.
+* errors: CanTrust's envelope becomes an Anthropic error envelope
+
+Not translated (and why)
+------------------------
+* images -- the gateway answers "multimodal content is not supported" for any
+  content array, so an image block becomes a short text note instead of a 400
+  that would kill the turn.
+* ``thinking`` / ``reasoning`` -- the gateway exposes no reasoning field.
+* prompt-cache directives -- there is no cache to direct.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+#: The API root. CanTrust appends /chat/completions for inference.
+DEFAULT_UPSTREAM = "https://api.cantrustai.xyz/v1"
+
+#: The catalogue lives beside the API root, not under it.
+DEFAULT_CATALOG = "https://api.cantrustai.xyz/api/models"
+
+#: A free, tool-capable model on the catalogue. The wrapper overrides this with
+#: the model the user picked.
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
+
+#: Claude Code itself is the only client; 32 MiB is far beyond any real turn.
+MAX_BODY = 32 * 1024 * 1024
+
+#: CanTrust advertises ceilings up to 943,718 tokens. Claude Code never asks
+#: for anything close, and an unbounded max_tokens lets a chatty model ramble
+#: for minutes, so the request is capped here.
+MAX_OUTPUT_HARD_CAP = 131072
+
+#: A fenced block longer than this is not a tool call; it is prose that happens
+#: to contain a fence. Dumping it as text beats buffering forever.
+MAX_FENCE = 64 * 1024
+
+#: Borrowed client-side handling for the /model picker. This proxy does not use
+#: it, but keeping the name here documents why every CanTrust id needs
+#: behavesAs, and the tests assert it is the same value the wrapper writes.
+BEHAVES_AS = "claude-sonnet-4-5"
+
+#: The fence tag this proxy asks the model to use.
+CALL_FENCE = "```tool_call"
+RESULT_FENCE = "```tool_result"
+
+
+class UpstreamError(Exception):
+    """A failure from CanTrust, already turned into a sentence for the user."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _error_envelope(kind: str, message: str) -> dict:
+    return {"type": "error", "error": {"type": kind, "message": message}}
+
+
+def _kind_for(status: int) -> str:
+    if status == 401:
+        return "authentication_error"
+    if status == 403:
+        return "permission_error"
+    if status == 404:
+        return "not_found_error"
+    if status == 429:
+        return "rate_limit_error"
+    if status in (400, 422):
+        return "invalid_request_error"
+    return "api_error"
+
+
+def explain_failure(status: int, body: str) -> str:
+    """A sentence a user can act on, from CanTrust's error envelope.
+
+    The envelope is ``{"error": {"message", "type", "code"}}``. A bad model id
+    comes back as HTTP 500 with ``not in allowlist``, which reads like a server
+    fault but is a client mistake, so it is named as one.
+    """
+    text = (body or "").strip()
+    detail = ""
+    error_type = ""
+    try:
+        payload = json.loads(text) if text else {}
+    except ValueError:
+        payload = {}
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            detail = str(error.get("message") or "")
+            error_type = str(error.get("type") or "")
+        elif isinstance(error, str):
+            detail = error
+        if not detail:
+            detail = str(payload.get("detail") or payload.get("message") or "")
+    lowered = (detail or text).lower()
+
+    if status == 401 or "invalid or revoked api key" in lowered \
+            or "missing or invalid authorization" in lowered:
+        return ("CanTrust rejected the API key. Create or rotate one at "
+                "https://cantrustai.xyz/dashboard/.")
+    if "not in allowlist" in lowered:
+        return ("CanTrust does not serve that model id. Pick one from the "
+                "catalogue the picker lists. " + (detail[:160] if detail else "")).strip()
+    if status == 402:
+        return ("the CanTrust account cannot fund this request. Add credits at "
+                "https://cantrustai.xyz/dashboard/, or use a free model.")
+    if status == 403:
+        return f"CanTrust refused the request (HTTP 403): {detail[:200] or 'forbidden'}"
+    if status == 429 or "rate limit" in lowered:
+        return ("CanTrust rate-limited the request (60 per minute). Wait a "
+                "moment and retry.")
+    if "multimodal" in lowered:
+        return ("CanTrust does not accept images on this route. Remove the "
+                "image and retry.")
+    if "must not be empty" in lowered:
+        return ("CanTrust rejected an empty message. This is a proxy bug; "
+                "please report it. " + detail[:160]).strip()
+    if status == 503:
+        return ("no CanTrust endpoint could serve this model right now. Retry, "
+                "or pick another model. " + (detail[:160] if detail else "")).strip()
+    if detail:
+        return f"CanTrust answered HTTP {status}: {detail[:300]}"
+    if status == 200:
+        return "CanTrust reported an error in the response stream."
+    return f"CanTrust answered HTTP {status}."
+
+
+# ---------------------------------------------------------------------------
+# Anthropic content -> plain text
+# ---------------------------------------------------------------------------
+
+
+def _blocks(content) -> list:
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    return [{"type": "text", "text": str(content)}]
+
+
+def flatten_text(content) -> str:
+    """Flatten Anthropic content (string or blocks) to plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content)
+    parts: list = []
+    for block in content:
+        if not isinstance(block, dict):
+            parts.append(str(block))
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            parts.append(block.get("text") or "")
+        elif kind == "tool_use":
+            parts.append(render_call(block.get("name"),
+                                     block.get("input") or {},
+                                     block.get("id")))
+        elif kind == "tool_result":
+            parts.append(render_result(block))
+        elif kind in ("image", "document"):
+            parts.append("[%s omitted - this route takes text only]" % kind)
+        elif kind in ("thinking", "redacted_thinking"):
+            # The model's private reasoning is not part of the task, and
+            # echoing it back is rejected by several providers.
+            continue
+    return "\n\n".join(p for p in parts if p)
+
+
+# ---------------------------------------------------------------------------
+# the emulated tool protocol
+# ---------------------------------------------------------------------------
+
+
+def render_call(name, arguments, call_id=None) -> str:
+    """One emulated tool call, in the fenced form the model is asked to use."""
+    if not isinstance(name, str) or not name:
+        return ""
+    payload = {"name": name, "arguments": arguments
+               if isinstance(arguments, dict) else {}}
+    if call_id:
+        payload["id"] = call_id
+    return CALL_FENCE + "\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
+def render_result(block: dict) -> str:
+    """One emulated tool result, as the model will read it back."""
+    body = flatten_text(block.get("content"))
+    if block.get("is_error"):
+        body = "Error: " + body if body else "Error"
+    payload = {"id": block.get("tool_use_id") or "", "content": body}
+    return RESULT_FENCE + "\n" + json.dumps(payload, ensure_ascii=False) + "\n```"
+
+
+def tool_protocol(tools: list, tool_choice=None) -> str:
+    """The system-prompt block that teaches the model the emulated protocol.
+
+    Written to be unambiguous: the gateway has no tool field, so this text is
+    the entire contract. The tool schemas are included verbatim so the model
+    can fill ``arguments`` correctly.
+    """
+    if not tools:
+        return ""
+
+    lines = [
+        "# Calling tools",
+        "",
+        "This gateway does not support native tool calling. Tools are called by",
+        "writing a fenced block in your reply.",
+        "",
+        "To call a tool, write exactly this, with nothing else in the reply:",
+        "",
+        CALL_FENCE,
+        '{"name": "Bash", "arguments": {"command": "ls -la"}}',
+        "```",
+        "",
+        "Rules:",
+        "- The fence tag is exactly `tool_call` - lowercase, one word.",
+        '- The body is one JSON object with "name" (a tool name from the list',
+        '  below) and "arguments" (an object matching that tool\'s input schema).',
+        "- One block per call. Two blocks in one reply = two calls in parallel.",
+        "- When you call a tool, the reply contains only the block(s): no prose",
+        "  before or after, and no other text.",
+        "- The result comes back as a `tool_result` block. Read it, then",
+        "  continue the task.",
+        "- Never use XML tags such as <tool_calls> or <invoke>.",
+        "- When no tool is needed, reply normally in prose with no block.",
+        "",
+        "# Tools",
+        "",
+    ]
+
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        description = (tool.get("description") or "").strip()
+        schema = tool.get("input_schema")
+        if not isinstance(schema, dict):
+            schema = {"type": "object", "properties": {}}
+        lines.append("## " + name)
+        if description:
+            lines.append(description)
+        lines.append("Input schema: " + json.dumps(schema, ensure_ascii=False))
+        lines.append("")
+
+    # tool_choice has no gateway equivalent, so it becomes an instruction.
+    choice = tool_choice if isinstance(tool_choice, dict) else {}
+    kind = choice.get("type")
+    if kind == "any":
+        lines.append("You MUST call at least one tool in this reply.")
+    elif kind == "tool" and choice.get("name"):
+        lines.append("You MUST call the tool `%s` in this reply."
+                     % choice["name"])
+    elif kind == "none":
+        lines.append("Do NOT call any tool in this reply; answer in prose.")
+
+    return "\n".join(lines).strip()
+
+
+# ---------------------------------------------------------------------------
+# parsing emulated calls back out of a reply
+# ---------------------------------------------------------------------------
+
+_INVOKE_RE = re.compile(r'<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>', re.S)
+_PARAM_RE = re.compile(
+    r'<parameter\s+name="([^"]+)"(?:\s+[^>]*)?>(.*?)</parameter>', re.S)
+
+
+def _call_from_object(obj) -> list:
+    """Turn one parsed JSON object into zero or more (name, args, id) tuples."""
+    out = []
+    if isinstance(obj, list):
+        for item in obj:
+            out.extend(_call_from_object(item))
+        return out
+    if not isinstance(obj, dict):
+        return out
+    name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+    if not isinstance(name, str) or not name:
+        return out
+    arguments = obj.get("arguments")
+    if arguments is None:
+        arguments = obj.get("input")
+    if arguments is None:
+        arguments = obj.get("parameters")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = {}
+    if not isinstance(arguments, dict):
+        arguments = {}
+    call_id = obj.get("id")
+    out.append((name, arguments, call_id if isinstance(call_id, str) else None))
+    return out
+
+
+def parse_fence_body(body: str) -> list:
+    """Parse the body of a ```tool_call fence into calls."""
+    text = (body or "").strip()
+    if not text:
+        return []
+    try:
+        return _call_from_object(json.loads(text))
+    except ValueError:
+        pass
+    # Some models wrap the object in prose or emit several objects back to
+    # back. Take every balanced {...} run and try each.
+    calls = []
+    depth = 0
+    start = -1
+    for index, char in enumerate(text):
+        if char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and start >= 0:
+                    try:
+                        calls.extend(_call_from_object(
+                            json.loads(text[start:index + 1])))
+                    except ValueError:
+                        pass
+                    start = -1
+    return calls
+
+
+def parse_xml_body(body: str) -> list:
+    """Parse Anthropic's native XML tool syntax into calls."""
+    calls = []
+    for match in _INVOKE_RE.finditer(body or ""):
+        name = match.group(1)
+        arguments = {}
+        for param in _PARAM_RE.finditer(match.group(2)):
+            key = param.group(1)
+            value = param.group(2)
+            # A parameter that is itself JSON (an array or object) should not
+            # arrive as a string, or the tool receives the wrong type.
+            stripped = value.strip()
+            if stripped[:1] in ("{", "["):
+                try:
+                    arguments[key] = json.loads(stripped)
+                    continue
+                except ValueError:
+                    pass
+            arguments[key] = value
+        if name:
+            calls.append((name, arguments, None))
+    return calls
+
+
+def parse_calls(text: str) -> list:
+    """Every emulated call in a complete reply, in order."""
+    calls = []
+    for match in re.finditer(r"```tool_call\s*\n(.*?)```", text or "", re.S):
+        calls.extend(parse_fence_body(match.group(1)))
+    if not calls:
+        for match in re.finditer(r"<tool_calls>(.*?)</tool_calls>", text or "",
+                                 re.S):
+            calls.extend(parse_xml_body(match.group(1)))
+    return calls
+
+
+def strip_calls(text: str) -> str:
+    """The prose of a reply with every emulated call removed."""
+    cleaned = re.sub(r"```tool_call\s*\n.*?```", "", text or "", flags=re.S)
+    cleaned = re.sub(r"<tool_calls>.*?</tool_calls>", "", cleaned, flags=re.S)
+    return cleaned.strip()
+
+
+class ToolCallSplitter:
+    """Separate prose from emulated calls in a *streaming* reply.
+
+    The client must never see a fence: Claude Code would print it as text and
+    then the tool would never run. So text is emitted only once it cannot still
+    become part of a call, which means holding back a tail that is a prefix of
+    an opener (`` ` ``, `` ```tool ``, ``<tool_`` ...).
+    """
+
+    PATTERNS = (
+        (CALL_FENCE, "```", "fence"),
+        ("<tool_calls>", "</tool_calls>", "xml"),
+    )
+
+    def __init__(self):
+        self._buf = ""
+        self._open = None
+        self._body = ""
+        self.calls = []
+
+    def _partial_tail(self) -> int:
+        """Length of the longest suffix of the buffer that could open a call."""
+        best = 0
+        for opener, _closer, _kind in self.PATTERNS:
+            limit = min(len(opener) - 1, len(self._buf))
+            for size in range(limit, 0, -1):
+                if self._buf.endswith(opener[:size]):
+                    if size > best:
+                        best = size
+                    break
+        return best
+
+    def _finish(self, kind: str, body: str) -> None:
+        if kind == "fence":
+            self.calls.extend(parse_fence_body(body))
+        else:
+            self.calls.extend(parse_xml_body(body))
+
+    def feed(self, text: str) -> str:
+        """Append a delta; return the prose that is safe to emit now."""
+        if not text:
+            return ""
+        self._buf += text
+        out = []
+        while True:
+            if self._open is None:
+                best = None
+                for pattern in self.PATTERNS:
+                    index = self._buf.find(pattern[0])
+                    if index >= 0 and (best is None or index < best[0]):
+                        best = (index, pattern)
+                if best is None:
+                    keep = self._partial_tail()
+                    if keep:
+                        out.append(self._buf[:-keep])
+                        self._buf = self._buf[-keep:]
+                    else:
+                        out.append(self._buf)
+                        self._buf = ""
+                    break
+                index, pattern = best
+                if index:
+                    out.append(self._buf[:index])
+                self._buf = self._buf[index + len(pattern[0]):]
+                self._open = pattern
+                self._body = ""
+                continue
+
+            opener, closer, kind = self._open
+            index = self._buf.find(closer)
+            if index < 0:
+                if len(self._body) + len(self._buf) > MAX_FENCE:
+                    # Not a call after all. Put it back as text rather than
+                    # buffering without bound.
+                    out.append(opener + self._body + self._buf)
+                    self._buf = ""
+                    self._open = None
+                    self._body = ""
+                    break
+                # Hold back a tail that could still become the closer: a
+                # stream that arrives one character at a time would otherwise
+                # swallow the closing backticks into the body and never end
+                # the fence.
+                keep = 0
+                for size in range(min(len(closer) - 1, len(self._buf)), 0, -1):
+                    if self._buf.endswith(closer[:size]):
+                        keep = size
+                        break
+                if keep:
+                    self._body += self._buf[:-keep]
+                    self._buf = self._buf[-keep:]
+                else:
+                    self._body += self._buf
+                    self._buf = ""
+                break
+            self._body += self._buf[:index]
+            self._buf = self._buf[index + len(closer):]
+            self._finish(kind, self._body)
+            self._open = None
+            self._body = ""
+        return "".join(out)
+
+    def flush(self) -> str:
+        """End of stream: emit whatever is left, salvaging a truncated call."""
+        out = ""
+        if self._open is not None:
+            opener, _closer, kind = self._open
+            # A stream that died mid-fence still carries a usable call when the
+            # JSON is complete; try it, and fall back to text.
+            before = len(self.calls)
+            self._finish(kind, self._body + self._buf)
+            if len(self.calls) == before:
+                out = opener + self._body + self._buf
+            self._open = None
+            self._body = ""
+            self._buf = ""
+            return out
+        out = self._buf
+        self._buf = ""
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Anthropic request -> CanTrust request
+# ---------------------------------------------------------------------------
+
+
+def _tool_input(arguments) -> dict:
+    if isinstance(arguments, dict):
+        return arguments
+    try:
+        value = json.loads(arguments or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def anthropic_messages(system, messages, tools: list, tool_choice=None) -> list:
+    """Build the CanTrust message array from Anthropic ``system`` + ``messages``.
+
+    Everything is text: the gateway rejects content arrays, null content and
+    empty content, so each turn is flattened and empty turns are dropped.
+    """
+    out: list = []
+
+    system_text = flatten_text(system).strip()
+    protocol = tool_protocol(tools, tool_choice)
+    if protocol:
+        system_text = (system_text + "\n\n" + protocol).strip() if system_text \
+            else protocol
+    if system_text:
+        out.append({"role": "system", "content": system_text})
+
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role") or "user"
+        blocks = _blocks(message.get("content"))
+
+        if role == "assistant":
+            parts = []
+            for block in blocks:
+                kind = block.get("type")
+                if kind == "text":
+                    text = block.get("text") or ""
+                    if text:
+                        parts.append(text)
+                elif kind == "tool_use":
+                    rendered = render_call(block.get("name"),
+                                           block.get("input") or {},
+                                           block.get("id"))
+                    if rendered:
+                        parts.append(rendered)
+                elif kind in ("thinking", "redacted_thinking"):
+                    continue
+            content = "\n\n".join(p for p in parts if p).strip()
+            # The gateway rejects an empty content string, so a turn that
+            # carried only reasoning is dropped rather than sent blank.
+            if not content:
+                continue
+            out.append({"role": "assistant", "content": content})
+            continue
+
+        # A user turn may carry tool results, text, and images. All of it
+        # becomes one text turn: the gateway has no tool role.
+        parts = []
+        for block in blocks:
+            kind = block.get("type")
+            if kind == "tool_result":
+                parts.append(render_result(block))
+            elif kind == "text":
+                text = block.get("text") or ""
+                if text:
+                    parts.append(text)
+            elif kind == "image":
+                parts.append("[image omitted - this route takes text only]")
+            elif kind == "document":
+                parts.append("[document omitted - this route takes text only]")
+            elif kind in ("thinking", "redacted_thinking"):
+                continue
+        content = "\n\n".join(p for p in parts if p).strip()
+        if not content:
+            continue
+
+        # Merge into the previous user turn: the gateway accepts consecutive
+        # user messages, but one turn is what the model expects to see.
+        if out and out[-1].get("role") == "user":
+            out[-1]["content"] = out[-1]["content"] + "\n\n" + content
+        else:
+            out.append({"role": "user", "content": content})
+
+    # The gateway requires at least one user message.
+    if not any(m.get("role") == "user" for m in out):
+        out.append({"role": "user", "content": "(continue)"})
+
+    return out
+
+
+def build_payload(body: dict, default_model: str, max_output: int = 0) -> dict:
+    """Translate an Anthropic Messages request into a CanTrust chat body."""
+    model = body.get("model")
+    if not isinstance(model, str) or "/" not in model:
+        # Claude Code names background calls after Anthropic tiers
+        # ("claude-sonnet-4-5", "sonnet", "haiku"); CanTrust has no such ids.
+        model = default_model
+
+    tools = [t for t in (body.get("tools") or []) if isinstance(t, dict)]
+    messages = anthropic_messages(body.get("system"), body.get("messages"),
+                                  tools, body.get("tool_choice"))
+    payload: dict = {"model": model, "messages": messages}
+
+    max_tokens = body.get("max_tokens")
+    if isinstance(max_tokens, int) and max_tokens > 0:
+        cap = max_output if max_output and max_output > 0 else MAX_OUTPUT_HARD_CAP
+        payload["max_tokens"] = min(max_tokens, cap, MAX_OUTPUT_HARD_CAP)
+
+    for name in ("temperature", "top_p"):
+        value = body.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            payload[name] = value
+
+    stop = body.get("stop_sequences")
+    if isinstance(stop, list) and stop:
+        payload["stop"] = [s for s in stop if isinstance(s, str)]
+
+    if body.get("stream"):
+        payload["stream"] = True
+
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# CanTrust response -> Anthropic response
+# ---------------------------------------------------------------------------
+
+
+def usage_of(usage) -> dict:
+    usage = usage if isinstance(usage, dict) else {}
+    input_tokens = usage.get("prompt_tokens")
+    output_tokens = usage.get("completion_tokens")
+    input_tokens = int(input_tokens) if isinstance(input_tokens, int) else 0
+    output_tokens = int(output_tokens) if isinstance(output_tokens, int) else 0
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+
+
+def stop_reason_of(finish: str, has_tools: bool) -> str:
+    if has_tools:
+        return "tool_use"
+    if finish == "length":
+        return "max_tokens"
+    return "end_turn"
+
+
+def openai_to_anthropic(data: dict, model: str) -> dict:
+    choice = (data.get("choices") or [{}])[0]
+    if not isinstance(choice, dict):
+        choice = {}
+    message = choice.get("message") or {}
+    if not isinstance(message, dict):
+        message = {}
+
+    text = message.get("content")
+    if isinstance(text, list):
+        text = "".join(part.get("text") or "" for part in text
+                       if isinstance(part, dict))
+    if not isinstance(text, str):
+        text = ""
+
+    calls = parse_calls(text)
+    prose = strip_calls(text)
+
+    content: list = []
+    if prose:
+        content.append({"type": "text", "text": prose})
+    for name, arguments, call_id in calls:
+        content.append({
+            "type": "tool_use",
+            "id": call_id or ("toolu_" + uuid.uuid4().hex[:24]),
+            "name": name,
+            "input": arguments,
+        })
+    if not content:
+        content.append({"type": "text", "text": ""})
+
+    return {
+        "id": "msg_" + uuid.uuid4().hex[:24],
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason_of(choice.get("finish_reason"), bool(calls)),
+        "stop_sequence": None,
+        "usage": usage_of(data.get("usage")),
+    }
+
+
+def estimate_input_tokens(body: dict) -> int:
+    """A chars/4 estimate of a request, used only where CanTrust reports nothing.
+
+    Streaming responses carry usage only in the last chunk, but Anthropic's
+    message_start carries input_tokens. An estimate is more useful than a
+    literal zero for the client's context display; the exact figure is not
+    invented for billing and is not used here for that.
+    """
+    chars = len(flatten_text(body.get("system")))
+    for message in body.get("messages") or []:
+        if isinstance(message, dict):
+            chars += len(flatten_text(message.get("content")))
+    chars += len(json.dumps(body.get("tools") or []))
+    return max(1, chars // 4)
+
+
+def sse(event: str, data: dict) -> bytes:
+    return ("event: %s\ndata: %s\n\n"
+            % (event, json.dumps(data, ensure_ascii=False))).encode()
+
+
+def message_start(msg_id: str, model: str, input_tokens: int = 0) -> bytes:
+    return sse("message_start", {
+        "type": "message_start",
+        "message": {
+            "id": msg_id, "type": "message", "role": "assistant",
+            "model": model, "content": [], "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+        },
+    })
+
+
+def tool_block(index: int, name: str, call_id: str, arguments: dict) -> list:
+    return [
+        sse("content_block_start", {
+            "type": "content_block_start", "index": index,
+            "content_block": {
+                "type": "tool_use", "id": call_id,
+                "name": name, "input": {},
+            },
+        }),
+        sse("content_block_delta", {
+            "type": "content_block_delta", "index": index,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(arguments, ensure_ascii=False),
+            },
+        }),
+        sse("content_block_stop", {"type": "content_block_stop",
+                                   "index": index}),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# talking to CanTrust
+# ---------------------------------------------------------------------------
+
+
+def _request(path: str, key: str, payload: dict = None, stream: bool = False):
+    data = None
+    headers = {
+        "Authorization": "Bearer " + key,
+        "Accept": "text/event-stream" if stream else "application/json",
+        "User-Agent": "zim-claude-cantrust-proxy/1.0",
+    }
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        path, data=data, headers=headers,
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        return urllib.request.urlopen(request, timeout=600)
+    except urllib.error.HTTPError as error:
+        try:
+            raw = error.read().decode("utf-8", "replace")
+        except OSError:
+            raw = ""
+        raise UpstreamError(
+            error.code, explain_failure(error.code, raw)) from error
+    except (urllib.error.URLError, OSError) as error:
+        raise UpstreamError(0, "could not reach CanTrust: %s" % error) from error
+
+
+def iter_sse(response):
+    """Yield parsed CanTrust SSE objects, raising on an error frame."""
+    for raw in response:
+        try:
+            line = raw.decode("utf-8", "replace").strip()
+        except AttributeError:
+            line = str(raw).strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if data == "[DONE]":
+            return
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("error"):
+            raise UpstreamError(200, explain_failure(200, data))
+        yield obj
+
+
+# ---------------------------------------------------------------------------
+# the HTTP surface Claude Code talks to
+# ---------------------------------------------------------------------------
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "zim-claude-cantrust-proxy"
+
+    model = DEFAULT_MODEL
+    upstream = DEFAULT_UPSTREAM
+    catalog = DEFAULT_CATALOG
+    max_output = 0
+
+    def log_message(self, fmt, *args):  # noqa: A003 - silence, Claude owns tty
+        pass
+
+    # ---- helpers ---------------------------------------------------------
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def _error(self, status: int, message: str) -> None:
+        self._json(status, _error_envelope(_kind_for(status), message))
+
+    def _read_body(self) -> bytes:
+        length = self.headers.get("Content-Length")
+        if length:
+            try:
+                size = int(length)
+            except ValueError:
+                size = 0
+            if size < 0 or size > MAX_BODY:
+                return b""
+            return self.rfile.read(size)
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            chunks = []
+            total = 0
+            while True:
+                line = self.rfile.readline(128).strip()
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    self.rfile.readline(128)
+                    break
+                total += size
+                if total > MAX_BODY:
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)
+            return b"".join(chunks)
+        return b""
+
+    def _key(self) -> str:
+        auth = self.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+            if token:
+                return token
+        token = (self.headers.get("x-api-key") or "").strip()
+        return token or (os.environ.get("CANTRUST_API_KEY") or "").strip()
+
+    def _body_json(self) -> dict:
+        raw = self._read_body()
+        if not raw:
+            return {}
+        try:
+            value = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    # ---- routes ----------------------------------------------------------
+
+    def do_GET(self):  # noqa: N802 - fixed by BaseHTTPRequestHandler
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path in ("/", "/health"):
+            self._json(200, {"ok": True, "model": self.model,
+                             "upstream": self.upstream,
+                             "tools": "emulated"})
+            return
+        if path in ("/v1/models", "/models"):
+            # The catalogue is public, so no key is required to read it. It is
+            # reshaped into the OpenAI list form Claude Code's discovery
+            # expects, even though the wrapper does not rely on it.
+            try:
+                response = _request(self.catalog, self._key() or "none")
+                raw = response.read()
+                response.close()
+            except UpstreamError as error:
+                self._error(error.status or 502, error.message)
+                return
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                self._error(502, "CanTrust returned a non-JSON model list")
+                return
+            models = payload.get("models") if isinstance(payload, dict) else None
+            if not isinstance(models, list):
+                self._json(200, {"object": "list", "data": []})
+                return
+            data = []
+            for entry in models:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("kind") not in (None, "text"):
+                    continue
+                if entry.get("listed") is False:
+                    continue
+                data.append({
+                    "id": entry.get("id"),
+                    "object": "model",
+                    "owned_by": "cantrust",
+                    "name": entry.get("name") or entry.get("id"),
+                    "context_length": entry.get("contextLength"),
+                })
+            self._json(200, {"object": "list", "data": data})
+            return
+        self._error(404, "no route at %s" % self.path)
+
+    def do_POST(self):  # noqa: N802
+        path = self.path.split("?")[0].rstrip("/")
+        if path.endswith("/count_tokens"):
+            body = self._body_json()
+            self._json(200, {"input_tokens": estimate_input_tokens(body)})
+            return
+        if not path.endswith("/messages"):
+            self._error(404, "no route at %s" % self.path)
+            return
+        self._messages()
+
+    # ---- the Messages route ---------------------------------------------
+
+    def _messages(self) -> None:
+        body = self._body_json()
+        if not body:
+            self._error(400, "empty or invalid JSON request body")
+            return
+        key = self._key()
+        if not key:
+            self._error(401, "no CanTrust API key on the request")
+            return
+
+        payload = build_payload(body, self.model, self.max_output)
+        model = payload.get("model") or self.model
+        stream = bool(body.get("stream"))
+
+        try:
+            response = _request(self.upstream + "/chat/completions", key,
+                                payload, stream=stream)
+        except UpstreamError as error:
+            self._error(error.status or 502, error.message)
+            return
+
+        if not stream:
+            try:
+                raw = response.read()
+            except OSError as error:
+                self._error(502, "reading CanTrust response failed: %s" % error)
+                return
+            finally:
+                try:
+                    response.close()
+                except OSError:
+                    pass
+            try:
+                data = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                self._error(502, "CanTrust returned a non-JSON response")
+                return
+            if isinstance(data, dict) and data.get("error"):
+                self._error(502, explain_failure(200, raw.decode(
+                    "utf-8", "replace")))
+                return
+            if not isinstance(data, dict):
+                self._error(502, "CanTrust returned an unexpected response")
+                return
+            self._json(200, openai_to_anthropic(data, model))
+            return
+
+        self._stream(response, model, body)
+
+    def _stream(self, response, model: str, request_body: dict = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def write(chunk: bytes) -> None:
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        msg_id = "msg_" + uuid.uuid4().hex[:24]
+        splitter = ToolCallSplitter()
+        text_open = False
+        finish = ""
+        usage = None
+
+        try:
+            write(message_start(msg_id, model,
+                                estimate_input_tokens(request_body or {})))
+            for chunk in iter_sse(response):
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                choice = choices[0]
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") or {}
+                if not isinstance(delta, dict):
+                    delta = {}
+
+                text = delta.get("content")
+                if isinstance(text, str) and text:
+                    prose = splitter.feed(text)
+                    if prose:
+                        if not text_open:
+                            write(sse("content_block_start", {
+                                "type": "content_block_start", "index": 0,
+                                "content_block": {"type": "text", "text": ""},
+                            }))
+                            text_open = True
+                        write(sse("content_block_delta", {
+                            "type": "content_block_delta", "index": 0,
+                            "delta": {"type": "text_delta", "text": prose},
+                        }))
+
+                if choice.get("finish_reason"):
+                    finish = str(choice["finish_reason"])
+
+            tail = splitter.flush()
+            if tail:
+                if not text_open:
+                    write(sse("content_block_start", {
+                        "type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    }))
+                    text_open = True
+                write(sse("content_block_delta", {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": tail},
+                }))
+
+            next_index = 0
+            if text_open:
+                write(sse("content_block_stop", {
+                    "type": "content_block_stop", "index": 0}))
+                next_index = 1
+            elif not splitter.calls:
+                # Anthropic requires at least one content block. A blank text
+                # block is the honest representation of an empty reply.
+                write(sse("content_block_start", {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                }))
+                write(sse("content_block_stop", {
+                    "type": "content_block_stop", "index": 0}))
+                next_index = 1
+
+            emitted = 0
+            for name, arguments, call_id in splitter.calls:
+                if not name:
+                    continue
+                call_id = call_id or ("toolu_" + uuid.uuid4().hex[:24])
+                for chunk in tool_block(next_index + emitted, name, call_id,
+                                        arguments):
+                    write(chunk)
+                emitted += 1
+
+            stop = stop_reason_of(finish, bool(emitted))
+            usage_obj = usage_of(usage)
+            write(sse("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop, "stop_sequence": None},
+                "usage": {"output_tokens": usage_obj["output_tokens"]},
+            }))
+            write(sse("message_stop", {"type": "message_stop"}))
+        except UpstreamError as error:
+            try:
+                write(sse("error", _error_envelope(
+                    _kind_for(error.status), error.message)))
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError):
+            # Claude Code hung up (Ctrl-C, or it stopped reading).
+            pass
+        finally:
+            try:
+                response.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+
+def _watch_parent(pid: int) -> None:
+    """Exit when the wrapper that started us disappears (POSIX only).
+
+    The wrapper also kills the proxy on exit, but a SIGKILLed wrapper would
+    otherwise leave a listener behind. Windows uses the wrapper's finally block.
+    """
+    if os.name != "posix":
+        return
+    while True:
+        time.sleep(2)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            os._exit(0)
+        except PermissionError:
+            pass
+
+
+def main(argv: list = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="zim-claude-cantrust-proxy",
+        description="Translate Anthropic Messages to CanTrust chat completions.")
+    parser.add_argument("--port", type=int, default=0,
+                        help="port to bind (0 picks a free one)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="address to bind (default 127.0.0.1)")
+    parser.add_argument("--model", default=DEFAULT_MODEL,
+                        help="model to use for Anthropic tier names")
+    parser.add_argument("--upstream", default=DEFAULT_UPSTREAM,
+                        help="CanTrust API root")
+    parser.add_argument("--catalog", default=DEFAULT_CATALOG,
+                        help="CanTrust model catalogue URL")
+    parser.add_argument("--max-output", type=int, default=0,
+                        help="cap max_tokens at this model ceiling")
+    parser.add_argument("--port-file", default="",
+                        help="write the bound port here for the wrapper")
+    parser.add_argument("--parent-pid", type=int, default=0,
+                        help="exit when this process disappears")
+    args = parser.parse_args(argv)
+
+    Handler.model = args.model
+    Handler.upstream = args.upstream.rstrip("/")
+    Handler.catalog = args.catalog
+    Handler.max_output = max(0, args.max_output)
+
+    ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.request_queue_size = 32
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    port = server.server_address[1]
+
+    if args.port_file:
+        temporary = args.port_file + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(str(port))
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
+        os.replace(temporary, args.port_file)
+
+    # The wrapper reads --port-file; the line is for a human running this by
+    # hand. Nothing else ever writes to stdout.
+    print("PORT=%d" % port, flush=True)
+
+    if args.parent_pid > 0:
+        threading.Thread(target=_watch_parent, args=(args.parent_pid,),
+                         daemon=True).start()
+
+    def terminate(signum, frame):
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        # Ctrl-C in the terminal would otherwise kill the translation layer
+        # while Claude Code is still cleaning up. The wrapper stops us.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

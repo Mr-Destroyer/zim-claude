@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
-# zim-claude - run Claude Code against Numes.
+# zim-claude - run Claude Code against CanTrust.
 #
-# Numes (https://numes.ai) is an OpenAI-compatible inference marketplace. Claude
-# Code speaks only the Anthropic Messages API, so this wrapper starts a small
-# local translation proxy (zim-claude-numes-proxy), points one `claude` process
-# at it, and tears it down when the session ends. No daemon is installed
+# CanTrust (https://cantrustai.xyz) is an OpenAI-compatible inference gateway.
+# Claude Code speaks only the Anthropic Messages API, so this wrapper starts a
+# small local translation proxy (zim-claude-cantrust-proxy), points one `claude`
+# process at it, and tears it down when the session ends. No daemon is installed
 # system-wide and nothing is written to your shell profile.
+#
+# CanTrust's gateway is text-only: it rejects native tool calling, strips
+# `tool_calls` from responses, and refuses content arrays, null content and
+# empty content. The proxy therefore drives the tool loop by prompt emulation -
+# tool definitions go into the system prompt, the model answers with a fenced
+# `tool_call` block, and the proxy turns that back into real Anthropic
+# `tool_use` blocks. Claude Code cannot tell the difference.
 #
 # Every argument is forwarded verbatim to `claude`. This script deliberately
 # parses NO options of its own: `zim-claude --help`, `zim-claude mcp list`,
@@ -16,23 +23,25 @@
 #
 # What a run does:
 #
-#   1. takes a Numes key from the environment, the state dir, or a prompt
-#   2. validates it against GET /key (and reads the remaining budget)
-#   3. fetches the tool-capable catalog from GET /models
+#   1. takes a CanTrust key from the environment, the state dir, or a prompt
+#   2. validates it with a real inference call (the metadata routes 401 even
+#      for a good key, so they cannot be used as a probe)
+#   3. fetches the public catalogue from GET /api/models
 #   4. lets the user pick a model, showing each model's price (free first)
-#   5. writes a session settings file so `/model` lists every Numes model
+#   5. writes a session settings file so `/model` lists every CanTrust model
 #   6. starts the local translation proxy on a free loopback port
 #   7. exports ANTHROPIC_* for this process only, runs claude, stops the proxy
 #
 #   ZIM_CLAUDE_API_KEY            key to use; skips the prompt and the cache
-#                                 (NUMES_API_KEY is accepted too)
+#                                 (CANTRUST_API_KEY is accepted too)
 #   ZIM_CLAUDE_MODEL              model id to use; skips the picker
-#   ZIM_CLAUDE_BASE_URL           API root (default https://api.numes.ai/api/v1)
+#   ZIM_CLAUDE_BASE_URL           API root (default https://api.cantrustai.xyz/v1)
+#   ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../api/models)
 #   ZIM_CLAUDE_BIN                claude binary (default: `claude` on PATH)
 #   ZIM_CLAUDE_STATE_DIR          key cache, last pick and the settings file
 #   ZIM_CLAUDE_NO_UPDATE=1        never auto-update
-#   ZIM_CLAUDE_NO_PICKER=1        do not add Numes models to `/model`
-#   ZIM_CLAUDE_FREE_ONLY=1        only offer models priced $0 in and $0 out
+#   ZIM_CLAUDE_NO_PICKER=1        do not add CanTrust models to `/model`
+#   ZIM_CLAUDE_FREE_ONLY=1        only offer models on the free tier
 #   ZIM_CLAUDE_PROXY_URL          use an existing translation proxy instead of
 #                                 starting the bundled one
 #   ZIM_CLAUDE_PYTHON             python3 interpreter for the proxy
@@ -50,19 +59,22 @@ while [[ -L "$_zc_src" ]]; do
 done
 _self_dir="$(cd -P -- "$(dirname -- "$_zc_src")" && pwd)"
 
-# The API root. Numes appends /chat/completions for inference and serves
-# /key and /models beside it; the catalog is at /models, not /models/v1.
-BASE_URL="${ZIM_CLAUDE_BASE_URL:-https://api.numes.ai/api/v1}"
+# The API root. CanTrust appends /chat/completions for inference. The
+# catalogue is NOT under it: it lives at /api/models on the bare host, and it
+# is public, so it is fetched without a key.
+BASE_URL="${ZIM_CLAUDE_BASE_URL:-https://api.cantrustai.xyz/v1}"
 BASE_URL="${BASE_URL%/}"
+CATALOG_URL="${ZIM_CLAUDE_CATALOG_URL:-https://api.cantrustai.xyz/api/models}"
 STATE_DIR="${ZIM_CLAUDE_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/zim-claude}"
 LAST_MODEL_FILE="$STATE_DIR/last-model"
-KEY_FILE="$STATE_DIR/numes.key"
+KEY_FILE="$STATE_DIR/cantrust.key"
 SETTINGS_FILE="$STATE_DIR/claude-settings.json"
 
-# The model a fresh install starts on: free, tool-capable, 1M context. Every
-# price on Numes is per token; a free model is genuinely $0 in and $0 out, but
-# a paid model still draws down the account balance, so the picker prints the
-# price instead of calling the whole catalogue "free".
+# The model a fresh install starts on: free tier, 1M context, and the one that
+# followed the emulated tool protocol most reliably in testing. CanTrust prices
+# per million tokens; a "free" model is subsidised to a fraction of a credit
+# per message rather than literally $0, so the picker prints the tier and the
+# price instead of calling the whole catalogue free.
 DEFAULT_MODEL="deepseek/deepseek-v4.1-flash"
 
 CLAUDE_BIN="${ZIM_CLAUDE_BIN:-$(command -v claude 2>/dev/null || true)}"
@@ -74,7 +86,7 @@ if [[ -z "$PYTHON" ]]; then
   PYTHON="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
 fi
 
-PROXY_BIN="${ZIM_CLAUDE_PROXY_BIN:-$_self_dir/zim-claude-numes-proxy}"
+PROXY_BIN="${ZIM_CLAUDE_PROXY_BIN:-$_self_dir/zim-claude-cantrust-proxy}"
 
 # All diagnostics go to stderr: `zim-claude -p "x" --output-format json | jq`
 # must stay parseable, and the model menu must not pollute stdout either.
@@ -96,11 +108,11 @@ command -v curl >/dev/null 2>&1 \
   || die "curl is required to reach $BASE_URL, and it is not on PATH."
 
 [[ -n "$PYTHON" ]] \
-  || die "python3 is required for the Numes translation proxy.
+  || die "python3 is required for the CanTrust translation proxy.
        Install Python 3.8+ and re-run, or set ZIM_CLAUDE_PYTHON."
 "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' \
   2>/dev/null \
-  || die "Python 3.8+ is required for the Numes translation proxy: $PYTHON"
+  || die "Python 3.8+ is required for the CanTrust translation proxy: $PYTHON"
 
 # --- the terminal ------------------------------------------------------------
 #
@@ -133,7 +145,7 @@ sanitize() {
 
 # --- the API key -------------------------------------------------------------
 
-API_KEY="${ZIM_CLAUDE_API_KEY:-${NUMES_API_KEY:-}}"
+API_KEY="${ZIM_CLAUDE_API_KEY:-${CANTRUST_API_KEY:-}}"
 API_KEY="$(sanitize "$API_KEY")"
 
 if [[ -z "$API_KEY" && -s "$KEY_FILE" ]]; then
@@ -143,35 +155,38 @@ fi
 # A key that arrived from the environment is not the user's to retype: if it is
 # rejected, say so and stop. Only a key typed at the prompt is worth re-asking.
 key_from_env=0
-[[ -n "${ZIM_CLAUDE_API_KEY:-}${NUMES_API_KEY:-}" ]] && key_from_env=1
+[[ -n "${ZIM_CLAUDE_API_KEY:-}${CANTRUST_API_KEY:-}" ]] && key_from_env=1
 
 # A key from a provider this package no longer routes to cannot work here, and
-# silently sending it to Numes would read as "your key is broken". Name the
+# silently sending it to CanTrust would read as "your key is broken". Name the
 # real reason.
 case "$API_KEY" in
   coa_*)
-    die "that is a Coarena key (coa_...), and this package now routes to Numes.
-       Create a Numes key at https://numes.ai/dashboard/keys." ;;
+    die "that is a Coarena key (coa_...), and this package now routes to CanTrust.
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
   tj_*)
     die "that is a Token Juice key (tj_...), and this package does not route there.
-       Create a Numes key at https://numes.ai/dashboard/keys." ;;
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
   thk_*)
-    die "that is a TokenHarbor key (thk_...), and this package now routes to Numes.
-       Create a Numes key at https://numes.ai/dashboard/keys." ;;
+    die "that is a TokenHarbor key (thk_...), and this package now routes to CanTrust.
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
+  sk-ant-*)
+    die "that is an Anthropic key (sk-ant-...), and this package routes to CanTrust.
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
 esac
 
 # The same rule for the API root: pointing zim-claude at a provider this
 # package no longer supports is not a configuration worth running.
 case "${ZIM_CLAUDE_BASE_URL:-}" in
-  *coarena*|*tokenjuice*|*tokenharbor*)
+  *coarena*|*tokenjuice*|*tokenharbor*|*numes*)
     die "ZIM_CLAUDE_BASE_URL names a provider this package no longer routes to.
-       Unset it to use Numes (https://api.numes.ai/api/v1)." ;;
+       Unset it to use CanTrust (https://api.cantrustai.xyz/v1)." ;;
 esac
 
 ask_key() {
   open_tty || return 1
   printf '\n' >&2
-  info "Numes API key - create one at https://numes.ai/dashboard/keys"
+  info "CanTrust API key - create one at https://cantrustai.xyz/dashboard/"
   printf '  paste it here (input is hidden): ' >&2
   local typed=""
   IFS= read -r -s typed <&3 || typed=""
@@ -192,13 +207,14 @@ remember_key() {
   chmod 600 -- "$KEY_FILE" 2>/dev/null || true
 }
 
-# --- talking to Numes --------------------------------------------------------
+# --- talking to CanTrust -----------------------------------------------------
 
 HTTP_CODE=""
 HTTP_BODY=""
-#: The /key payload, kept separately: the picker prints the remaining budget,
-#: and by the time it runs HTTP_BODY holds the catalog.
-LIMITS_BODY=""
+
+#: The catalogue is public, so it is fetched without a key. It is kept apart
+#: from HTTP_BODY because the picker reads it after the key probe has run.
+CATALOG_BODY=""
 
 api_get() {
   local out
@@ -214,25 +230,39 @@ api_get() {
   [[ "$HTTP_CODE" =~ ^[0-9]{3}$ ]] || HTTP_CODE=000
 }
 
-# `id<TAB>name<TAB>context_length<TAB>prompt<TAB>completion<TAB>max_output`
-# per model. Numes' /models response is one flat list, so python3 reads it
-# properly; unlike the old wrapper there is no sed fallback, because the proxy
-# this route needs is Python anyway.
+# The catalogue lives on the bare host, not under the API root, and needs no
+# key. A failure here is not fatal: the picker falls back to the default model.
+fetch_catalog() {
+  local out
+  out="$(curl -sS --max-time 20 \
+           -H 'Accept: application/json' \
+           -w $'\n%{http_code}' \
+           "$CATALOG_URL" 2>/dev/null)" || out=$'\n000'
+  local code="${out##*$'\n'}"
+  local body="${out%$'\n'*}"
+  [[ "$code" == "200" ]] || return 1
+  CATALOG_BODY="$body"
+  return 0
+}
+
+# `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>in<TAB>out` per model.
 #
-# The context length is carried because Claude Code has no catalog entry for a
-# Numes id and therefore assumes a 1M-token window for it. Some catalogue
-# models are 128k, so that guess is 8x too generous and auto-compact would fire
-# far too late - the request would 400 on length before compaction ever ran.
-# The wrapper feeds the real number to CLAUDE_CODE_AUTO_COMPACT_WINDOW.
+# CanTrust's catalogue is a JSON object with a "models" array, and each entry
+# carries its own tier ("free" or "paid"), context length, output ceiling and
+# per-million prices. Only text models that are actually listed are offered:
+# the catalogue also advertises image models, which Claude Code cannot drive.
 #
-# Prices are per token, as decimal strings. They are carried untouched so the
-# picker can show "$0 in / $0 out" as "free" without inventing precision.
+# The context length is carried because Claude Code has no catalogue entry for
+# a CanTrust id and therefore assumes a 1M-token window for it. Some models are
+# 262k, so that guess is 4x too generous and auto-compact would fire far too
+# late - the request would fail on length before compaction ever ran. The
+# wrapper feeds the real number to CLAUDE_CODE_AUTO_COMPACT_WINDOW.
 parse_models() {
-  printf '%s' "$HTTP_BODY" | "$PYTHON" -c '
+  printf '%s' "$CATALOG_BODY" | "$PYTHON" -c '
 import json, os, sys
 
 try:
-    data = json.load(sys.stdin).get("data") or []
+    data = json.load(sys.stdin).get("models") or []
 except Exception:
     sys.exit(0)
 
@@ -244,127 +274,75 @@ for entry in data:
     model = str(entry.get("id") or "").strip()
     if not model:
         continue
+    if entry.get("kind") not in (None, "text"):
+        continue
+    if entry.get("listed") is False:
+        continue
+    tier = str(entry.get("tier") or "").strip().lower()
+    if free_only and tier != "free":
+        continue
     name = str(entry.get("name") or model).replace("\t", " ").replace("\n", " ")
-    ctx = entry.get("context_length")
+    ctx = entry.get("contextLength")
     ctx = str(ctx) if isinstance(ctx, int) and ctx > 0 else ""
-    max_out = entry.get("maximum_output_length")
-    if not isinstance(max_out, int) or max_out <= 0:
-        max_out = entry.get("maximum_output_tokens")
+    max_out = entry.get("maxCompletionTokens")
     max_out = str(max_out) if isinstance(max_out, int) and max_out > 0 else ""
     pricing = entry.get("pricing") if isinstance(entry.get("pricing"), dict) else {}
-    prompt = pricing.get("prompt")
-    completion = pricing.get("completion")
+    prompt = pricing.get("inputPerMToken")
+    completion = pricing.get("outputPerMToken")
     prompt = str(prompt) if prompt is not None else ""
     completion = str(completion) if completion is not None else ""
+    # Free tier first, then cheapest, then by id so the order is stable.
     try:
-        total = float(prompt) + float(completion)
+        cost = float(prompt) + float(completion)
     except Exception:
-        total = float("inf")
-    if free_only and total != 0:
-        continue
-    rows.append((total, model, name, ctx, prompt, completion, max_out))
+        cost = float("inf")
+    rank = 0 if tier == "free" else 1
+    rows.append((rank, cost, model, name, ctx, max_out, tier, prompt, completion))
 
-rows.sort(key=lambda row: (row[0], row[1]))
-for _, model, name, ctx, prompt, completion, max_out in rows:
-    print("\t".join((model, name, ctx, prompt, completion, max_out)))
+rows.sort(key=lambda row: (row[0], row[1], row[2]))
+for _, _, model, name, ctx, max_out, tier, prompt, completion in rows:
+    print("\t".join((model, name, ctx, max_out, tier, prompt, completion)))
 ' 2>/dev/null || true
 }
 
-# One field out of the catalog row for a model id. Returns empty when the model
-# is not in the list (a pinned id that the key cannot see, for example).
+# One field out of the catalogue row for a model id. Returns empty when the
+# model is not in the list (a pinned id the catalogue no longer carries).
 model_field() {
   local wanted="$1" field="$2" line
-  local id name ctx prompt completion max_out
-  while IFS=$'\t' read -r id name ctx prompt completion max_out; do
+  local id name ctx max_out tier prompt completion
+  while IFS=$'\t' read -r id name ctx max_out tier prompt completion; do
     [[ "$id" == "$wanted" ]] || continue
     case "$field" in
       ctx)        printf '%s' "$ctx" ;;
+      max_out)    printf '%s' "$max_out" ;;
+      tier)       printf '%s' "$tier" ;;
       prompt)     printf '%s' "$prompt" ;;
       completion) printf '%s' "$completion" ;;
-      max_out)    printf '%s' "$max_out" ;;
     esac
     return 0
   done <<<"$ALL_MODELS"
   return 0
 }
 
-# The day's remaining allowance / usage, from the /key payload. Printed beside
-# the model list because "free" here means a $0 price, not an unlimited
-# account: paid models draw down the key's balance.
-budget_line() {
-  [[ -n "$LIMITS_BODY" ]] || return 0
-  printf '%s' "$LIMITS_BODY" | "$PYTHON" -c '
-import json, sys
-
-try:
-    data = json.load(sys.stdin).get("data") or {}
-except Exception:
-    sys.exit(0)
-if not isinstance(data, dict):
-    sys.exit(0)
-
-def money(value, currency):
-    try:
-        number = float(value)
-    except Exception:
-        return ""
-    if currency == "BTC":
-        return ("%g sats" % number)
-    return ("$%.2f" % number)
-
-currency = data.get("billing_currency") or "USD"
-limit = data.get("limit")
-remaining = data.get("limit_remaining")
-usage = data.get("usage")
-if data.get("disabled"):
-    print("key disabled")
-elif limit is not None and remaining is not None:
-    print("%s of %s left" % (money(remaining, currency), money(limit, currency)))
-elif usage is not None:
-    print("%s used" % money(usage, currency))
-' 2>/dev/null || true
-}
-
-key_is_disabled() {
-  printf '%s' "$LIMITS_BODY" | grep -q '"disabled"[[:space:]]*:[[:space:]]*true'
-}
-
-# The key's billing currency. Numes returns prices in that currency, so a USD
-# key gets "$/M" and a BTC key gets satoshis per million; printing "$" for a BTC
-# price would be wrong by orders of magnitude.
-billing_currency() {
-  [[ -n "$LIMITS_BODY" ]] || { printf 'USD'; return; }
-  printf '%s' "$LIMITS_BODY" | "$PYTHON" -c '
-import json, sys
-try:
-    data = json.load(sys.stdin).get("data") or {}
-    print(data.get("billing_currency") or "USD")
-except Exception:
-    print("USD")
-' 2>/dev/null || printf 'USD'
-}
-
-CURRENCY="USD"
-
 # --- the model picker --------------------------------------------------------
 
 MODEL=""
 ALL_MODELS=""
 
+# CanTrust prices per million tokens, and marks each model "free" or "paid".
+# The tier is what the user is really choosing between - a free model is
+# subsidised to a fraction of a credit per message, a paid one draws down the
+# balance - so the tier leads and the price follows.
 price_label() {
-  local prompt="$1" completion="$2" pin pout
-  [[ -n "$prompt" && -n "$completion" ]] || { printf '?'; return; }
-  if awk -v p="$prompt" -v c="$completion" 'BEGIN { exit !(p == 0 && c == 0) }'; then
+  local tier="$1" prompt="$2" completion="$3" pin pout
+  if [[ "$tier" == "free" ]]; then
     printf 'free'
     return
   fi
-  pin="$(awk -v x="$prompt" 'BEGIN { printf "%.4g", x * 1000000 }')"
-  pout="$(awk -v x="$completion" 'BEGIN { printf "%.4g", x * 1000000 }')"
-  if [[ "$CURRENCY" == "BTC" ]]; then
-    printf '%s/%s sats per M' "$pin" "$pout"
-  else
-    printf '$%s/$%s per M' "$pin" "$pout"
-  fi
+  [[ -n "$prompt" && -n "$completion" ]] || { printf 'paid'; return; }
+  pin="$(awk -v x="$prompt" 'BEGIN { printf "%.4g", x }')"
+  pout="$(awk -v x="$completion" 'BEGIN { printf "%.4g", x }')"
+  printf '$%s/$%s per M' "$pin" "$pout"
 }
 
 ctx_label() {
@@ -379,16 +357,16 @@ ctx_label() {
 
 choose_model() {
   local -a ids=() labels=() prices=() ctxs=()
-  local line id label ctx prompt completion max_out
+  local line id label ctx max_out tier prompt completion
   local free_count=0
 
-  while IFS=$'\t' read -r id label ctx prompt completion max_out; do
+  while IFS=$'\t' read -r id label ctx max_out tier prompt completion; do
     [[ -n "$id" ]] || continue
     ids+=("$id")
     labels+=("${label:-$id}")
-    prices+=("$(price_label "$prompt" "$completion")")
+    prices+=("$(price_label "$tier" "$prompt" "$completion")")
     ctxs+=("$(ctx_label "$ctx")")
-    if [[ "$(price_label "$prompt" "$completion")" == "free" ]]; then
+    if [[ "$tier" == "free" ]]; then
       free_count=$((free_count + 1))
     fi
   done <<<"$ALL_MODELS"
@@ -409,6 +387,13 @@ choose_model() {
     return 0
   fi
 
+  # A one-item menu is noise, and it would block a non-interactive run for an
+  # answer that has only one possibility. Take it.
+  if (( ${#ids[@]} == 1 )); then
+    MODEL="${ids[0]}"
+    return 0
+  fi
+
   # Default to last time's pick when it is still on offer, so pressing Enter
   # repeatedly is stable instead of drifting to whatever sorts first. A fresh
   # install starts on DEFAULT_MODEL when the catalog still lists it.
@@ -426,17 +411,12 @@ choose_model() {
   open_tty || die "no terminal to choose a model on.
        Set ZIM_CLAUDE_MODEL=<model-id> to skip the picker."
 
-  local budget summary
-  budget="$(budget_line)"
-  summary="${#ids[@]} tool-capable"
+  local summary
+  summary="${#ids[@]} text models"
   (( free_count > 0 )) && summary+=", $free_count free"
   [[ "${ZIM_CLAUDE_FREE_ONLY:-0}" == "1" ]] && summary="free models only"
   printf '\n' >&2
-  if [[ -n "$budget" ]]; then
-    info "models on ${BASE_URL#https://} - $summary - $budget"
-  else
-    info "models on ${BASE_URL#https://} - $summary"
-  fi
+  info "models on ${BASE_URL#https://} - $summary"
   for i in "${!ids[@]}"; do
     printf '  %2d) %-46s %-24s %-16s %s\n' \
       "$((i + 1))" "${ids[$i]}" "${labels[$i]}" "${prices[$i]}" "${ctxs[$i]}" >&2
@@ -467,23 +447,23 @@ remember_model() {
 # --- the model picker inside Claude Code -------------------------------------
 #
 # `/model` lists Claude Code's built-in lineup, which knows nothing about
-# Numes' ids. Two mechanisms can change that:
+# CanTrust's ids. Two mechanisms can change that:
 #
 #   * CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 asks Claude Code to read
 #     /v1/models itself - but it keeps only ids containing "claude" or
-#     "anthropic", so on Numes it would hide deepseek, google, kimi, qwen,
+#     "anthropic", so on CanTrust it would hide deepseek, glm, kimi, qwen,
 #     mistral and the rest.
 #   * the `modelPicker` settings key lists any id, in any order, under any
 #     label, with no filter at all.
 #
 # So the wrapper writes a settings file and passes it with `--settings`, which
 # applies to this session only. Nothing is written to ~/.claude/settings.json:
-# these models exist only while routed through Numes, and a plain `claude`
+# these models exist only while routed through CanTrust, and a plain `claude`
 # in another terminal must not inherit them.
 #
 # `replaceBuiltInOptions` is on because the built-in rows are Anthropic-API ids
-# that Numes does not serve under those names; leaving them in the picker would
-# offer rows that 404 on selection.
+# that CanTrust does not serve under those names; leaving them in the picker
+# would offer rows that fail on selection.
 #
 # `behavesAs` is set on every row. None of them is an id Claude Code knows -
 # even the Claude models are `anthropic/claude-*`, not `claude-*` - so without
@@ -538,57 +518,74 @@ write_settings_file() {
   SETTINGS_WRITTEN=1
 }
 
-# --- validate the key and fetch the catalog ----------------------------------
+# --- validate the key and fetch the catalogue --------------------------------
 
 _prev_base_url="${ANTHROPIC_BASE_URL:-}"
 attempt=0
 
+# CanTrust has no usable credential probe. Every metadata route (/api/me,
+# /api/keys, /api/credits/balance) answers 401 "Invalid or expired token" even
+# for a key that works perfectly on /v1/chat/completions, so probing one of
+# them would reject every valid key. The only honest test is a real inference
+# call, which is what this does: one token, on the cheapest free model.
+probe_key() {
+  local model="${1:-$DEFAULT_MODEL}"
+  local out code body
+  out="$(curl -sS --max-time 60 \
+           -H "Authorization: Bearer $API_KEY" \
+           -H 'Content-Type: application/json' \
+           -H 'Accept: application/json' \
+           -w $'\n%{http_code}' \
+           -X POST "$BASE_URL/chat/completions" \
+           -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" \
+           2>/dev/null)" || out=$'\n000'
+  code="${out##*$'\n'}"
+  body="${out%$'\n'*}"
+  HTTP_CODE="$code"
+  HTTP_BODY="$body"
+  [[ "$HTTP_CODE" =~ ^[0-9]{3}$ ]] || HTTP_CODE=000
+}
+
 while :; do
   if [[ -z "$API_KEY" ]]; then
     if ! ask_key; then
-      die "a Numes API key is required.
-       Get one at https://numes.ai/dashboard/keys, then either paste it when
-       prompted, or export NUMES_API_KEY and re-run."
+      die "a CanTrust API key is required.
+       Get one at https://cantrustai.xyz/dashboard/, then either paste it when
+       prompted, or export CANTRUST_API_KEY and re-run."
     fi
   fi
 
-  # /key is the credential probe: 401 without a valid key, 200 with one. It
-  # also carries the key's limit, remaining balance and usage, which is the
-  # only budget figure an inference key is allowed to read (/credits needs a
-  # management key).
-  api_get /key
+  probe_key
 
   case "$HTTP_CODE" in
     200)
-      LIMITS_BODY="$HTTP_BODY"
-      if key_is_disabled; then
-        die "this Numes key is disabled.
-       Enable or create one at https://numes.ai/dashboard/keys."
-      fi
-      CURRENCY="$(billing_currency)"
       break
       ;;
     401|403)
       if (( key_from_env )); then
-        die "Numes rejected ZIM_CLAUDE_API_KEY (HTTP $HTTP_CODE).
-       Rotate it at https://numes.ai/dashboard/keys."
+        die "CanTrust rejected ZIM_CLAUDE_API_KEY (HTTP $HTTP_CODE).
+       Rotate it at https://cantrustai.xyz/dashboard/."
       fi
       attempt=$((attempt + 1))
-      warn "Numes rejected that key (HTTP $HTTP_CODE)."
+      warn "CanTrust rejected that key (HTTP $HTTP_CODE)."
       if (( attempt >= 3 )); then
         die "giving up after 3 rejected keys.
-       Create or rotate one at https://numes.ai/dashboard/keys."
+       Create or rotate one at https://cantrustai.xyz/dashboard/."
       fi
       rm -f -- "$KEY_FILE" 2>/dev/null || true
       API_KEY=""
       continue
       ;;
     402)
-      die "Numes cannot fund this request: the account is on a funding hold.
-       Add credits at https://numes.ai/dashboard/billing, or use a free model."
+      # The key is valid; the account is out of credit. That is worth saying
+      # precisely, because "invalid key" would send the user to rotate a key
+      # that is fine.
+      die "this CanTrust key is valid but the account has no credit left.
+       ${HTTP_BODY:0:200}
+       Top up at https://cantrustai.xyz/dashboard/, or use a free model."
       ;;
     429)
-      die "Numes is rate-limiting this key (HTTP 429).
+      die "CanTrust is rate-limiting this key (HTTP 429, 60 requests/minute).
        Wait a moment and retry."
       ;;
     000)
@@ -597,7 +594,7 @@ while :; do
        somewhere else."
       ;;
     *)
-      die "$BASE_URL/key answered HTTP $HTTP_CODE.
+      die "$BASE_URL/chat/completions answered HTTP $HTTP_CODE.
        ${HTTP_BODY:0:300}"
       ;;
   esac
@@ -605,39 +602,24 @@ done
 
 remember_key
 
-# The catalogue is filtered to models that can drive Claude Code: text output
-# and tool calling. The OS sort is by price, so the genuinely free models come
-# first. If a key can see no tool-capable model, retry unfiltered and warn
-# rather than showing an empty menu.
-api_get "/models?output_modalities=text&supported_parameters=tools&sort=pricing-low-to-high"
-case "$HTTP_CODE" in
-  200) ;;
-  503) die "Numes' catalogue is temporarily unavailable (HTTP 503).
-       Retry in a minute; the endpoint publishes a new snapshot every 30s." ;;
-  000) die "could not reach $BASE_URL/models.
-       Check your connection, or set ZIM_CLAUDE_BASE_URL." ;;
-  *)   die "$BASE_URL/models answered HTTP $HTTP_CODE.
-       ${HTTP_BODY:0:300}" ;;
-esac
+# The catalogue is public and lives on the bare host. A failure here is not
+# fatal: the picker falls back to the default model rather than refusing to
+# start, because the key has already been proven to work.
+if ! fetch_catalog; then
+  warn "could not read the model catalogue at $CATALOG_URL; using $DEFAULT_MODEL."
+  CATALOG_BODY=""
+fi
 
 ALL_MODELS="$(parse_models || true)"
-if [[ -z "$ALL_MODELS" ]]; then
-  warn "no tool-capable models matched; retrying the catalogue without the tools filter."
-  api_get "/models?output_modalities=text&sort=pricing-low-to-high"
-  case "$HTTP_CODE" in
-    200) ALL_MODELS="$(parse_models || true)" ;;
-    *)   die "$BASE_URL/models answered HTTP $HTTP_CODE.
-       ${HTTP_BODY:0:300}" ;;
-  esac
-fi
 
 if [[ -z "$ALL_MODELS" ]]; then
   if [[ "${ZIM_CLAUDE_FREE_ONLY:-0}" == "1" ]]; then
-    die "no free tool-capable models are listed for this key.
-       Unset ZIM_CLAUDE_FREE_ONLY to see the paid catalogue."
+    die "no free text models are listed in the catalogue.
+       Unset ZIM_CLAUDE_FREE_ONLY to see the paid models."
   fi
-  die "$BASE_URL/models returned no models this key can use.
-       ${HTTP_BODY:0:300}"
+  warn "the catalogue listed no usable text models; using $DEFAULT_MODEL."
+  ALL_MODELS="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+    "$DEFAULT_MODEL" "$DEFAULT_MODEL" 1048576 131072 free 0 0)"
 fi
 
 choose_model
@@ -646,15 +628,16 @@ write_settings_file
 
 # --- the translation proxy ---------------------------------------------------
 #
-# Claude Code sends Anthropic Messages; Numes accepts OpenAI Chat Completions.
-# The proxy translates both directions, including native tool calls and SSE.
-# It listens on loopback only, on a port the kernel picks, for this session.
+# Claude Code sends Anthropic Messages; CanTrust accepts OpenAI Chat Completions
+# and nothing else. The proxy translates both directions, including the
+# prompt-emulated tool loop and SSE. It listens on loopback only, on a port the
+# kernel picks, for this session.
 
 PROXY_BASE="${ZIM_CLAUDE_PROXY_URL:-}"
 PROXY_BASE="${PROXY_BASE%/}"
 _proxy_pid=""
 _port_file=""
-_proxy_log="$STATE_DIR/numes-proxy.log"
+_proxy_log="$STATE_DIR/cantrust-proxy.log"
 
 cleanup_proxy() {
   local status=$?
@@ -674,7 +657,7 @@ start_proxy() {
   [[ -n "$PROXY_BASE" ]] && return 0
 
   [[ -f "$PROXY_BIN" ]] \
-    || die "the Numes translation proxy is missing: $PROXY_BIN
+    || die "the CanTrust translation proxy is missing: $PROXY_BIN
        Re-run install.sh, or set ZIM_CLAUDE_PROXY_BIN."
 
   mkdir -p -- "$STATE_DIR" 2>/dev/null || true
@@ -685,7 +668,7 @@ start_proxy() {
     mv -f -- "$_proxy_log" "$_proxy_log.1" 2>/dev/null || true
   fi
 
-  _port_file="$STATE_DIR/numes-proxy-$$.port"
+  _port_file="$STATE_DIR/cantrust-proxy-$$.port"
   rm -f -- "$_port_file" 2>/dev/null || true
 
   local maxout
@@ -697,12 +680,13 @@ start_proxy() {
   # it on each request as a bearer token, so a local process that finds the
   # port still cannot spend the user's balance.
   (
-    unset NUMES_API_KEY ZIM_CLAUDE_API_KEY
+    unset CANTRUST_API_KEY ZIM_CLAUDE_API_KEY
     exec "$PYTHON" "$PROXY_BIN" \
       --port 0 \
       --port-file "$_port_file" \
       --model "$MODEL" \
       --upstream "$BASE_URL" \
+      --catalog "$CATALOG_URL" \
       --max-output "$maxout" \
       --parent-pid $$ \
       >>"$_proxy_log" 2>&1 </dev/null
@@ -719,22 +703,22 @@ start_proxy() {
   done
 
   if [[ ! -s "$_port_file" ]]; then
-    warn "the Numes translation proxy did not start; log: $_proxy_log"
+    warn "the CanTrust translation proxy did not start; log: $_proxy_log"
     tail -n 20 "$_proxy_log" 2>/dev/null >&2 || true
-    die "cannot start the Numes translation proxy."
+    die "cannot start the CanTrust translation proxy."
   fi
 
   local port
   port="$(sanitize "$(cat "$_port_file" 2>/dev/null || true)")"
   [[ "$port" =~ ^[0-9]+$ ]] \
-    || die "the Numes translation proxy reported an invalid port: $port"
+    || die "the CanTrust translation proxy reported an invalid port: $port"
 
   PROXY_BASE="http://127.0.0.1:$port"
 
   if ! curl -fsS --max-time 3 "$PROXY_BASE/health" >/dev/null 2>&1; then
-    warn "the Numes translation proxy is not answering; log: $_proxy_log"
+    warn "the CanTrust translation proxy is not answering; log: $_proxy_log"
     tail -n 20 "$_proxy_log" 2>/dev/null >&2 || true
-    die "the Numes translation proxy failed its health check."
+    die "the CanTrust translation proxy failed its health check."
   fi
 }
 
@@ -763,14 +747,14 @@ fi
 info "model: $MODEL"
 
 # Process-scoped only: plain `claude` in this shell is untouched. Claude Code
-# sends the Numes key as a bearer token; the proxy forwards it upstream.
+# sends the CanTrust key as a bearer token; the proxy forwards it upstream.
 export ANTHROPIC_BASE_URL="$PROXY_BASE"
 export ANTHROPIC_AUTH_TOKEN="$API_KEY"
 export ANTHROPIC_MODEL="$MODEL"
 
 # Claude Code names its background and /model-picker calls after Anthropic
-# tiers. There is no reason to let those names reach Numes, which has no such
-# ids, so point every tier at the model that was chosen.
+# tiers. There is no reason to let those names reach CanTrust, which has no
+# such ids, so point every tier at the model that was chosen.
 export ANTHROPIC_SMALL_FAST_MODEL="$MODEL"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
@@ -797,16 +781,16 @@ for _a in "$@"; do
 done
 
 if (( _user_has_settings )); then
-  warn "your --settings wins; Numes models will not be added to /model"
+  warn "your --settings wins; CanTrust models will not be added to /model"
 elif (( SETTINGS_WRITTEN )) && [[ -s "$SETTINGS_FILE" ]]; then
   _claude_args+=(--settings "$SETTINGS_FILE")
 fi
 
 # --- the context window ------------------------------------------------------
 #
-# Claude Code has no catalog entry for a Numes id, so it assumes a 1M-token
-# window. Several catalogue models are 128k or 200k. Left alone, auto-compact
-# would wait for 1M tokens of history and the request would 400 on length long
+# Claude Code has no catalogue entry for a CanTrust id, so it assumes a
+# 1M-token window. Some catalogue models are 262k. Left alone, auto-compact
+# would wait for 1M tokens of history and the request would fail on length long
 # before that - the session dies instead of compacting.
 #
 # CLAUDE_CODE_AUTO_COMPACT_WINDOW is the lever that actually moves the window
@@ -817,7 +801,7 @@ fi
 _ctx="$(model_field "$MODEL" ctx)"
 if [[ -n "$_ctx" ]]; then
   # Claude Code caps the window it accepts at 1,000,000 and warns above it.
-  # Numes advertises 1,048,576 for some models; clamping keeps the session
+  # CanTrust advertises 1,048,576 for some models; clamping keeps the session
   # quiet and leaves only the last 48k unused.
   if (( _ctx > 1000000 )); then
     _ctx=1000000

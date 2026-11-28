@@ -46,13 +46,13 @@ for f in "$REPO/install.sh" "$REPO/scripts/zim-claude" "$REPO/scripts/start-lite
   else fail "syntax: ${f#"$REPO"/}" "$(bash -n "$f" 2>&1)"; fi
 done
 
-PROXY="$REPO/scripts/zim-claude-numes-proxy"
-if [[ -x "$PROXY" ]]; then pass "scripts/zim-claude-numes-proxy is executable"
-else fail "scripts/zim-claude-numes-proxy is executable" "the wrapper skips a non-executable proxy"; fi
+PROXY="$REPO/scripts/zim-claude-cantrust-proxy"
+if [[ -x "$PROXY" ]]; then pass "scripts/zim-claude-cantrust-proxy is executable"
+else fail "scripts/zim-claude-cantrust-proxy is executable" "the wrapper skips a non-executable proxy"; fi
 if python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$PROXY" 2>/dev/null; then
-  pass "syntax: scripts/zim-claude-numes-proxy"
+  pass "syntax: scripts/zim-claude-cantrust-proxy"
 else
-  fail "syntax: scripts/zim-claude-numes-proxy" "python3 could not compile it"
+  fail "syntax: scripts/zim-claude-cantrust-proxy" "python3 could not compile it"
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
@@ -136,7 +136,7 @@ else pass "no --break-system-packages advice remains"; fi
 
 # The public Token Juice key stays in the tree — it is public by design — but
 # it must not be loaded anywhere any more: the unlimited quota ended and
-# zim-claude routes to Numes. Any OTHER live-looking key is still a leak.
+# zim-claude routes to CanTrust. Any OTHER live-looking key is still a leak.
 if [[ -f "$REPO/config/token" ]] && \
    grep -qxE 'tj_[A-Za-z0-9_-]{16,}' "$REPO/config/token"; then
   pass "the public key still ships in config/token"
@@ -164,54 +164,76 @@ if hits="$(grep -rnE '(tj|lfu|thk)_[A-Za-z0-9_-]{16,}' "$REPO" \
   fail "no other live API key is committed" "$hits"
 else pass "no other live API key is committed"; fi
 
-# The wrapper routes to Numes, and the base URL includes /api/v1 because Numes
-# serves /key and /models beside the chat route.
-if grep -qF 'https://api.numes.ai/api/v1' "$REPO/scripts/zim-claude" &&
-   grep -qF 'https://numes.ai/dashboard/keys' "$REPO/scripts/zim-claude" &&
+# The wrapper routes to CanTrust. The base URL is the /v1 root because the
+# chat route is /v1/chat/completions; the catalogue is elsewhere and public.
+if grep -qF 'https://api.cantrustai.xyz/v1' "$REPO/scripts/zim-claude" &&
+   grep -qF 'https://cantrustai.xyz/dashboard/' "$REPO/scripts/zim-claude" &&
    grep -qF 'deepseek/deepseek-v4.1-flash' "$REPO/scripts/zim-claude"; then
-  pass "the wrapper targets Numes and defaults to a free deepseek model"
+  pass "the wrapper targets CanTrust and defaults to a free deepseek model"
 else
-  fail "the wrapper targets Numes and defaults to a free deepseek model" \
-       "expected https://api.numes.ai/api/v1, the key page and the default model"
+  fail "the wrapper targets CanTrust and defaults to a free deepseek model" \
+       "expected https://api.cantrustai.xyz/v1, the key page and the default model"
 fi
 
-# Numes is OpenAI-compatible, not Anthropic-native: the translation proxy is
+# The catalogue is on the bare host, not under the API root, and needs no key.
+if grep -qF 'https://api.cantrustai.xyz/api/models' "$REPO/scripts/zim-claude"; then
+  pass "the wrapper reads the catalogue from the bare host"
+else
+  fail "the wrapper reads the catalogue from the bare host" \
+       "the catalogue is at /api/models, not under /v1"
+fi
+
+# CanTrust is OpenAI-compatible, not Anthropic-native: the translation proxy is
 # mandatory, and the wrapper must ship it and point Claude Code at it.
-if grep -qF 'zim-claude-numes-proxy' "$REPO/scripts/zim-claude" &&
+if grep -qF 'zim-claude-cantrust-proxy' "$REPO/scripts/zim-claude" &&
    grep -qF 'ZIM_CLAUDE_PROXY_URL' "$REPO/scripts/zim-claude" &&
    grep -qF 'ANTHROPIC_BASE_URL="$PROXY_BASE"' "$REPO/scripts/zim-claude"; then
   pass "the wrapper starts and points Claude Code at the translation proxy"
 else
   fail "the wrapper starts and points Claude Code at the translation proxy" \
-       "Numes has no Anthropic Messages route; a direct base URL cannot work"
+       "CanTrust has no Anthropic Messages route; a direct base URL cannot work"
 fi
 
-# The credential probe must be /key, not /models: /key is the route that
-# actually 401s and it also carries the budget. /models alone would accept a
-# syntactically plausible key and only fail on the first turn.
+# The credential probe must be a real inference call. Every CanTrust metadata
+# route (/api/me, /api/keys, /api/credits/balance) answers 401 even for a key
+# that works, so probing one of them would reject every valid key.
+if grep -qF 'probe_key' "$REPO/scripts/zim-claude" &&
+   grep -qF 'chat/completions' "$REPO/scripts/zim-claude"; then
+  pass "the wrapper probes the key with a real inference call"
+else
+  fail "the wrapper probes the key with a real inference call" \
+       "the metadata routes 401 for valid keys, so they cannot be the probe"
+fi
 if grep -qF 'api_get /key' "$REPO/scripts/zim-claude"; then
-  pass "the wrapper probes /key for the credential"
+  fail "the wrapper no longer probes /key" "CanTrust has no /key route"
 else
-  fail "the wrapper probes /key for the credential" \
-       "a /models probe would not report the key's budget or disabled state"
+  pass "the wrapper no longer probes /key"
 fi
 
-# Claude Code is tool-driven, so a catalogue entry without tools cannot drive
-# it. The wrapper asks Numes for tool-capable text models only.
-if grep -qF 'supported_parameters=tools' "$REPO/scripts/zim-claude"; then
-  pass "the wrapper filters to tool-capable models"
+# CanTrust has no native tool calling, so the proxy must emulate it. A proxy
+# that forwarded `tools` would get an empty turn back.
+if grep -qF 'tool_protocol' "$REPO/scripts/zim-claude-cantrust-proxy" &&
+   grep -qF 'ToolCallSplitter' "$REPO/scripts/zim-claude-cantrust-proxy" &&
+   grep -qF 'tool_call' "$REPO/scripts/zim-claude-cantrust-proxy"; then
+  pass "the proxy emulates the tool protocol"
 else
-  fail "the wrapper filters to tool-capable models" \
-       "Claude Code cannot run on a model that does not call tools"
+  fail "the proxy emulates the tool protocol" \
+       "CanTrust strips tool_calls, so the loop must be prompt-emulated"
 fi
 
-# A Numes key is cached under its own name; reusing the Coarena filename would
+# A CanTrust key is cached under its own name; reusing the Numes filename would
 # silently send the old key to the new provider.
-if grep -qF 'numes.key' "$REPO/scripts/zim-claude"; then
-  pass "the wrapper caches under numes.key"
+if grep -qF 'cantrust.key' "$REPO/scripts/zim-claude"; then
+  pass "the wrapper caches under cantrust.key"
 else
-  fail "the wrapper caches under numes.key" \
-       "the Coarena key must not be mistaken for a Numes key"
+  fail "the wrapper caches under cantrust.key" \
+       "the Numes key must not be mistaken for a CanTrust key"
+fi
+
+if grep -qF 'https://api.numes.ai' "$REPO/scripts/zim-claude"; then
+  fail "the wrapper no longer routes to Numes" "a Numes base URL survived"
+else
+  pass "the wrapper no longer routes to Numes"
 fi
 
 if grep -qF 'https://coarena.ai/api' "$REPO/scripts/zim-claude"; then
@@ -274,25 +296,32 @@ fi
 
 # The Windows wrapper routes to the same place as the bash one, with the same
 # default model, the same translation proxy and the same /model mechanism.
-if grep -qF 'https://api.numes.ai/api/v1' "$REPO/windows/zim-claude.ps1" &&
+if grep -qF 'https://api.cantrustai.xyz/v1' "$REPO/windows/zim-claude.ps1" &&
    grep -qF 'deepseek/deepseek-v4.1-flash' "$REPO/windows/zim-claude.ps1" &&
-   grep -qF 'zim-claude-numes-proxy' "$REPO/windows/zim-claude.ps1" &&
+   grep -qF 'zim-claude-cantrust-proxy' "$REPO/windows/zim-claude.ps1" &&
    grep -qF 'modelPicker' "$REPO/windows/zim-claude.ps1"; then
-  pass "zim-claude.ps1 targets Numes with the same default, proxy and picker"
+  pass "zim-claude.ps1 targets CanTrust with the same default, proxy and picker"
 else
-  fail "zim-claude.ps1 targets Numes with the same default, proxy and picker" \
-       "expected https://api.numes.ai/api/v1, the default model, the proxy and modelPicker"
+  fail "zim-claude.ps1 targets CanTrust with the same default, proxy and picker" \
+       "expected https://api.cantrustai.xyz/v1, the default model, the proxy and modelPicker"
 fi
-if grep -qF "'/key'" "$REPO/windows/zim-claude.ps1"; then
-  pass "zim-claude.ps1 probes /key for the credential"
+if grep -qF 'Test-ApiKey' "$REPO/windows/zim-claude.ps1" &&
+   grep -qF 'chat/completions' "$REPO/windows/zim-claude.ps1"; then
+  pass "zim-claude.ps1 probes the key with a real inference call"
 else
-  fail "zim-claude.ps1 probes /key for the credential" \
-       "a /models probe cannot tell a good key from a missing one"
+  fail "zim-claude.ps1 probes the key with a real inference call" \
+       "the metadata routes 401 for valid keys, so they cannot be the probe"
 fi
-if grep -qF 'zim-claude-numes-proxy.py' "$REPO/windows/win-install.ps1"; then
-  pass "win-install.ps1 ships the Numes translation proxy"
+if grep -qF 'https://api.cantrustai.xyz/api/models' "$REPO/windows/zim-claude.ps1"; then
+  pass "zim-claude.ps1 reads the catalogue from the bare host"
 else
-  fail "win-install.ps1 ships the Numes translation proxy" \
+  fail "zim-claude.ps1 reads the catalogue from the bare host" \
+       "the catalogue is at /api/models, not under /v1"
+fi
+if grep -qF 'zim-claude-cantrust-proxy.py' "$REPO/windows/win-install.ps1"; then
+  pass "win-install.ps1 ships the CanTrust translation proxy"
+else
+  fail "win-install.ps1 ships the CanTrust translation proxy" \
        "the wrapper would have no proxy to start"
 fi
 if grep -qF 'tokenjuice\source' "$REPO/windows/zim-claude.ps1" 2>/dev/null ||
@@ -507,8 +536,8 @@ sbx_install >/dev/null 2>&1
 # litellm, so the installer reports missing prerequisites. Files still land.
 assert_eq "installer reports missing prereqs as exit 1" "1" "$?"
 [[ -x "$SBX/.local/bin/zim-claude" ]] && pass "wrapper installed" || fail "wrapper installed"
-[[ -x "$SBX/.local/bin/zim-claude-numes-proxy" ]] && pass "Numes translation proxy installed" \
-  || fail "Numes translation proxy installed"
+[[ -x "$SBX/.local/bin/zim-claude-cantrust-proxy" ]] && pass "CanTrust translation proxy installed" \
+  || fail "CanTrust translation proxy installed"
 [[ -x "$SBX/.local/bin/start-litellm.sh" ]] && pass "start-litellm.sh installed" || fail "start-litellm.sh installed"
 [[ -f "$SBX/tokenjuice/litellm-config.yaml" ]] && pass "model config created in ~/tokenjuice" \
   || fail "model config created in ~/tokenjuice"
@@ -641,14 +670,14 @@ section "a fresh install does not load the shipped key"
 # The public key still ships in config/token (it is public by design), but the
 # unlimited quota ended: nothing may load it any more. With no profile, no
 # terminal and no ZIM_CLAUDE_TOKEN, the installer must skip the credential and
-# carry on — the wrapper asks for its own Numes key on first run.
+# carry on — the wrapper asks for its own CanTrust key on first run.
 AUTOKEY_SBX="$(mktemp -d "${TMPDIR:-/tmp}/zim-test-autokey-XXXXXX")"
 out="$(env -i HOME="$AUTOKEY_SBX" PATH="$STUB_BIN:/usr/bin:/bin" TERM=dumb \
   bash "$REPO/install.sh" </dev/null 2>&1)"
 assert_contains "the shipped key is not used" "skipping the profile" "$out"
 # The skip must say what to do instead, and must not send the user to a route
 # this package no longer has.
-assert_contains "the skip names the Numes route" "routes to Numes" "$out"
+assert_contains "the skip names the CanTrust route" "routes to CanTrust" "$out"
 assert_lacks "the skip does not advertise TokenHarbor" "TokenHarbor" "$out"
 [[ -e "$AUTOKEY_SBX/tokenjuice/source" ]] \
   && fail "no profile is invented from config/token" "a profile was written" \
@@ -770,37 +799,43 @@ section "argument pass-through"
 
 ZC="$SBX/.local/bin/zim-claude"
 
-# The wrapper asks Numes for /key (credential + budget) and /models (catalog).
-# A stub answers both from ZC_KEY_STATUS / ZC_MODELS_STATUS, so no test needs
-# the network. It lives in its own bin dir: the installer's stub answers port
-# probes with a bare status code and no body.
+# The wrapper probes the key with a real inference call to /chat/completions
+# and reads the public catalogue from /api/models. A stub answers both from
+# ZC_PROBE_STATUS / ZC_CATALOG_STATUS, so no test needs the network. It lives
+# in its own bin dir: the installer's stub answers port probes with a bare
+# status code and no body.
 ZCURL="$SBX/zcbin"
 mkdir -p "$ZCURL"
 cat > "$ZCURL/curl" <<'EOF'
 #!/usr/bin/env bash
 # Test stub for curl. Deliberately avoids ${VAR:-{...}} defaults: bash ends
 # such an expansion at the first unescaped '}', truncating a JSON default.
+# The URL is the argument that looks like one. Taking the last argument would
+# break on a POST, where -d and its JSON body come last.
 url=""
-for a in "$@"; do url="$a"; done
+for a in "$@"; do
+  case "$a" in http://*|https://*) url="$a" ;; esac
+done
 code="${ZC_STATUS:-200}"
 body=""
 case "$url" in
-  */v1/key)
-    code="${ZC_KEY_STATUS:-$code}"
+  */api/models*)
+    code="${ZC_CATALOG_STATUS:-$code}"
     if [[ "$code" == "200" ]]; then
-      body="${ZC_KEY_BODY}"
+      body="${ZC_CATALOG}"
       if [[ -z "$body" ]]; then
-        body='{"data":{"hash":"test","label":"sk-...","name":"test","billing_currency":"USD","disabled":false,"limit":25,"limit_remaining":18.42,"limit_reset":"monthly","usage":6.58,"usage_daily":0.31,"usage_weekly":2.07,"usage_monthly":6.58,"created_at":"2026-09-01T09:30:00Z","updated_at":null,"expires_at":null,"is_management_key":false}}'
+        body='{"models":[{"id":"deepseek/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","kind":"text","tier":"free","listed":true,"contextLength":1048576,"maxCompletionTokens":943718,"pricing":{"inputPerMToken":0.051,"outputPerMToken":0.567}},{"id":"z-ai/glm-5.3-flash","name":"GLM 5.3 Flash","kind":"text","tier":"free","listed":true,"contextLength":1048576,"maxCompletionTokens":943717,"pricing":{"inputPerMToken":0.15,"outputPerMToken":0.5}},{"id":"anthropic/claude-sonnet-5.5","name":"Claude Sonnet 5.5","kind":"text","tier":"paid","listed":true,"contextLength":1000000,"maxCompletionTokens":128000,"pricing":{"inputPerMToken":2,"outputPerMToken":10}},{"id":"tencent/hy3","name":"Hy3","kind":"text","tier":"free","listed":true,"contextLength":262144,"maxCompletionTokens":128000,"pricing":{"inputPerMToken":0.132,"outputPerMToken":0.528}},{"id":"some/image-model","name":"Image","kind":"image","tier":"paid","listed":true},{"id":"hidden/model","name":"Hidden","kind":"text","tier":"paid","listed":false}]}'
       fi
     fi
     ;;
-  */v1/models*)
-    code="${ZC_MODELS_STATUS:-$code}"
+  */chat/completions*)
+    code="${ZC_PROBE_STATUS:-$code}"
     if [[ "$code" == "200" ]]; then
-      body="${ZC_MODELS}"
-      if [[ -z "$body" ]]; then
-        body='{"data":[{"id":"deepseek/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","context_length":1048576,"maximum_output_length":32768,"pricing":{"prompt":"0","completion":"0"}},{"id":"anthropic/claude-opus-5.5","name":"Claude Opus 5.5","context_length":1000000,"maximum_output_length":64000,"pricing":{"prompt":"0.000004","completion":"0.00002"}},{"id":"moonshotai/kimi-k3.1-pro","name":"Kimi K3.1 Pro","context_length":1048576,"maximum_output_length":32768,"pricing":{"prompt":"0","completion":"0"}},{"id":"openai/gpt-6-luna","name":"GPT-6 Luna","context_length":200000,"maximum_output_length":16384,"pricing":{"prompt":"0.000001","completion":"0.000002"}},{"id":"google/gemini-4-argon","name":"Gemini 4 Argon","context_length":200000,"maximum_output_length":16384,"pricing":{"prompt":"0.0000005","completion":"0.000001"}}]}'
-      fi
+      body='{"id":"gen-test","object":"chat.completion","model":"deepseek/deepseek-v4.1-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}'
+    elif [[ "$code" == "402" ]]; then
+      body='{"error":{"message":"Insufficient balance: need 1000, have 0.0000000000","type":"insufficient_balance","code":402}}'
+    elif [[ "$code" == "401" ]]; then
+      body='{"error":{"message":"Invalid or revoked API key","type":"invalid_api_key","code":401}}'
     fi
     ;;
 esac
@@ -813,7 +848,7 @@ ZSTATE="$SBX/zstate"
 # stderr is dropped here (and asserted separately where it matters) so the
 # wrapper's advisory warnings don't clutter the test log. The proxy is stubbed
 # out by ZIM_CLAUDE_PROXY_URL: these tests are about argument/env handling, not
-# translation, which tests/test-numes-proxy.py covers separately.
+# translation, which tests/test-cantrust-proxy.py covers separately.
 run_zc() { env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
   ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$ZSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
   ZIM_CLAUDE_PROXY_URL="http://127.0.0.1:9" \
@@ -861,10 +896,10 @@ assert_contains "ANTHROPIC_API_KEY is empty" "APIKEY=<>" "$out"
 assert_contains "every Anthropic tier is pinned to the chosen model" \
   "TIERS=deepseek/deepseek-v4.1-flash|deepseek/deepseek-v4.1-flash|deepseek/deepseek-v4.1-flash|deepseek/deepseek-v4.1-flash" "$out"
 
-# The base URL is the Numes proxy, never the upstream: Claude Code appends
-# /v1/messages, which Numes does not serve (404).
-assert_lacks "the base url is not the Numes upstream" \
-  "BASE_URL=https://api.numes.ai/api/v1" "$out"
+# The base URL is the CanTrust proxy, never the upstream: Claude Code appends
+# /v1/messages, which CanTrust does not serve.
+assert_lacks "the base url is not the CanTrust upstream" \
+  "BASE_URL=https://api.cantrustai.xyz/v1" "$out"
 
 # An inherited route from a provider this package no longer supports is
 # reported and replaced rather than followed.
@@ -904,34 +939,34 @@ section "the API key"
 # A key from the environment is the user's, not ours to keep on disk.
 rm -rf "$ZSTATE"
 run_zc --version >/dev/null 2>&1
-[[ -e "$ZSTATE/numes.key" ]] \
-  && fail "an environment key is never cached" "$ZSTATE/numes.key exists" \
+[[ -e "$ZSTATE/cantrust.key" ]] \
+  && fail "an environment key is never cached" "$ZSTATE/cantrust.key exists" \
   || pass "an environment key is never cached"
 
 # A key typed at the prompt IS cached, mode 600, so the prompt is a first-run
 # cost rather than a per-session tax.
 KSTATE="$SBX/state-keyed"
 mkdir -p "$KSTATE"
-printf 'sk-live-CACHED\n' > "$KSTATE/numes.key"
-chmod 600 "$KSTATE/numes.key"
+printf 'sk-live-CACHED\n' > "$KSTATE/cantrust.key"
+chmod 600 "$KSTATE/cantrust.key"
 out="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
   ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$KSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
   ZIM_CLAUDE_PROXY_URL="http://127.0.0.1:9" \
   ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash "$ZC" --version 2>/dev/null)"
 assert_contains "a cached key is used without a prompt" "TOKEN_SET=yes" "$out"
 
-# NUMES_API_KEY is the official name; it is accepted as an alias.
+# CANTRUST_API_KEY is the official name; it is accepted as an alias.
 out="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
   ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$ZSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
   ZIM_CLAUDE_PROXY_URL="http://127.0.0.1:9" \
-  NUMES_API_KEY=sk-live_ALIAS ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash \
+  CANTRUST_API_KEY=sk-live_ALIAS ZIM_CLAUDE_MODEL=deepseek/deepseek-v4.1-flash \
   "$ZC" --version 2>/dev/null)"
-assert_contains "NUMES_API_KEY is accepted" "TOKEN_SET=yes" "$out"
+assert_contains "CANTRUST_API_KEY is accepted" "TOKEN_SET=yes" "$out"
 
 section "keys from other providers are refused"
 
 # A key from a provider this package no longer routes to cannot work, and
-# sending it to Numes would read as "your key is broken".
+# sending it to CanTrust would read as "your key is broken".
 err="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
   ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$ZSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
   ZIM_CLAUDE_PROXY_URL="http://127.0.0.1:9" \
@@ -973,10 +1008,10 @@ done
 section "wrapper: the model picker"
 
 if command -v script >/dev/null 2>&1; then
-  # zc_pty <stdin> <shell-snippet> [models-json]
+  # zc_pty <stdin> <shell-snippet> [catalog-json]
   zc_pty() {
     printf '%s' "$1" | env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
-      ZC_MODELS="${3:-}" ZC_STATUS="${4:-200}" \
+      ZC_CATALOG="${3:-}" ZC_STATUS="${4:-200}" \
       script -qec "$2" /dev/null 2>&1
   }
 
@@ -987,26 +1022,27 @@ if command -v script >/dev/null 2>&1; then
   assert_contains "a missing key is asked for" "paste it here" "$out"
   assert_contains "the typed key is accepted" "TOKEN_SET=yes" "$out"
   assert_contains "the catalog is listed" "deepseek/deepseek-v4.1-flash" "$out"
-  assert_contains "a second free model is listed" "moonshotai/kimi-k3.1-pro" "$out"
+  assert_contains "a second free model is listed" "z-ai/glm-5.3-flash" "$out"
   assert_contains "display names are shown" "DeepSeek V4.1 Flash" "$out"
   assert_contains "free pricing is shown" "free" "$out"
   assert_contains "paid pricing is shown per million tokens" "per M" "$out"
-  assert_contains "the key's remaining budget is shown" "left" "$out"
-  assert_contains "the budget figure is shown" '$18.42 of $25.00' "$out"
+  # CanTrust has no per-key budget route that accepts an inference key, so the
+  # picker shows the tier and price instead of a balance.
+  assert_lacks "no budget line is invented" "left" "$out"
 
   # A fresh install defaults to the free DeepSeek model: Enter takes it.
   assert_contains "the default is deepseek" "MODEL=deepseek/deepseek-v4.1-flash" "$out"
-  assert_contains "the default is marked in the prompt" "select 1-5 [1]" "$out"
+  assert_contains "the default is marked in the prompt" "select 1-4 [1]" "$out"
 
-  # The second entry selects the second model (a free Kimi, after the sort).
+  # The second entry selects the second model (a free GLM, after the sort).
   out="$(zc_pty $'sk-live-TYPED\n2\n' \
         "ZIM_CLAUDE_BIN=$STUB ZIM_CLAUDE_STATE_DIR=$SBX/state-pick2 ZIM_CLAUDE_NO_UPDATE=1 ZIM_CLAUDE_PROXY_URL=http://127.0.0.1:9 $ZC --version")"
-  assert_contains "the second entry is selected" "MODEL=moonshotai/kimi-k3.1-pro" "$out"
+  assert_contains "the second entry is selected" "MODEL=z-ai/glm-5.3-flash" "$out"
 
   # A remembered choice becomes the default, so Enter is stable.
   out="$(zc_pty $'\n' \
         "ZIM_CLAUDE_BIN=$STUB ZIM_CLAUDE_STATE_DIR=$SBX/state-pick2 ZIM_CLAUDE_NO_UPDATE=1 ZIM_CLAUDE_PROXY_URL=http://127.0.0.1:9 $ZC --version")"
-  assert_contains "the last pick is remembered as the default" "select 1-5 [2]" "$out"
+  assert_contains "the last pick is remembered as the default" "select 1-4 [2]" "$out"
 
   # Nonsense is re-asked, not accepted.
   out="$(zc_pty $'9\n1\n' \
@@ -1017,15 +1053,15 @@ if command -v script >/dev/null 2>&1; then
   # A catalog whose default is absent still starts on the first entry.
   out="$(zc_pty $'sk-live-TYPED\n\n' \
         "ZIM_CLAUDE_BIN=$STUB ZIM_CLAUDE_STATE_DIR=$SBX/state-nodefault ZIM_CLAUDE_NO_UPDATE=1 ZIM_CLAUDE_PROXY_URL=http://127.0.0.1:9 $ZC --version" \
-        '{"data":[{"id":"google/gemini-4-argon","name":"Gemini 4 Argon","context_length":200000,"pricing":{"prompt":"0.0000005","completion":"0.000001"}},{"id":"moonshotai/kimi-k3.1-pro","name":"Kimi K3.1 Pro","context_length":1048576,"pricing":{"prompt":"0","completion":"0"}}]}')"
-  assert_contains "a catalog without the default falls back to the first" "MODEL=moonshotai/kimi-k3.1-pro" "$out"
+        '{"models":[{"id":"google/gemini-3.8-flash","name":"Gemini 3.8 Flash","kind":"text","tier":"paid","listed":true,"contextLength":1048576,"maxCompletionTokens":65536,"pricing":{"inputPerMToken":0.75,"outputPerMToken":3.75}},{"id":"tencent/hy3","name":"Hy3","kind":"text","tier":"free","listed":true,"contextLength":262144,"maxCompletionTokens":128000,"pricing":{"inputPerMToken":0.132,"outputPerMToken":0.528}}]}')"
+  assert_contains "a catalog without the default falls back to the first" "MODEL=tencent/hy3" "$out"
 
   # Free-only filters the catalogue before the picker is drawn.
   out="$(zc_pty $'\n' \
         "ZIM_CLAUDE_FREE_ONLY=1 ZIM_CLAUDE_BIN=$STUB ZIM_CLAUDE_STATE_DIR=$SBX/state-free ZIM_CLAUDE_NO_UPDATE=1 ZIM_CLAUDE_PROXY_URL=http://127.0.0.1:9 ZIM_CLAUDE_API_KEY=sk-live_TESTKEY $ZC --version")"
   assert_contains "free-only says what it is showing" "free models only" "$out"
   assert_contains "free-only keeps free models" "MODEL=deepseek/deepseek-v4.1-flash" "$out"
-  assert_lacks "free-only drops paid models" "anthropic/claude-opus-5.5" "$out"
+  assert_lacks "free-only drops paid models" "anthropic/claude-sonnet-5.5" "$out"
 else
   skip "script(1) not available — cannot drive the interactive prompts"
 fi
@@ -1042,7 +1078,7 @@ assert_contains "a pinned model is used" "MODEL=moonshotai/kimi-k3.1-pro" "$out"
 section "wrapper: /model gets the whole catalog"
 
 # Claude Code's own gateway discovery keeps only ids containing "claude" or
-# "anthropic", which would hide most of the Numes catalogue. The wrapper writes
+# "anthropic", which would hide most of the CanTrust catalogue. The wrapper writes
 # a modelPicker settings file instead and passes it with --settings.
 out="$(run_zc --version)"
 assert_contains "the settings file is passed" "--settings" "$out"
@@ -1060,10 +1096,12 @@ print(len(p["options"]))
 print("yes" if p.get("replaceBuiltInOptions") else "no")
 print(" ".join(o["model"] for o in p["options"]))
 ' "$SETTINGS" 2>/dev/null || true)"
-    assert_contains "  ...it lists every model" "5" "$(head -1 <<<"$rows")"
+    assert_contains "  ...it lists every usable model" "4" "$(head -1 <<<"$rows")"
     assert_contains "  ...it replaces the built-in lineup" "yes" "$(sed -n 2p <<<"$rows")"
     assert_contains "  ...slash-qualified ids are included" "deepseek/deepseek-v4.1-flash" "$rows"
-    assert_contains "  ...and so are Claude-labelled ids" "anthropic/claude-opus-5.5" "$rows"
+    assert_contains "  ...and so are Claude-labelled ids" "anthropic/claude-sonnet-5.5" "$rows"
+    assert_lacks "  ...image models are excluded" "some/image-model" "$rows"
+    assert_lacks "  ...unlisted models are excluded" "hidden/model" "$rows"
   else
     skip "python3 not available — cannot parse the settings file"
   fi
@@ -1106,7 +1144,7 @@ out="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
   ZIM_CLAUDE_NO_PICKER=1 "$ZC" --version 2>/dev/null)"
 assert_lacks "ZIM_CLAUDE_NO_PICKER=1 opts out even with a stale settings file" "--settings" "$out"
 
-# Every Numes id needs behavesAs: even anthropic/claude-* is not an id Claude
+# Every CanTrust id needs behavesAs: even anthropic/claude-* is not an id Claude
 # Code's own catalog knows, so without it the warning and the 1M assumption
 # come back.
 if [[ -f "$SETTINGS" ]] && command -v python3 >/dev/null 2>&1; then
@@ -1118,8 +1156,8 @@ for o in d["modelPicker"]["options"]:
 ' "$SETTINGS" 2>/dev/null || true)"
   assert_contains "a free id borrows a known model's handling" \
     "deepseek/deepseek-v4.1-flash=claude-sonnet-4-5" "$rows"
-  assert_contains "a Claude-labelled Numes id borrows it too" \
-    "anthropic/claude-opus-5.5=claude-sonnet-4-5" "$rows"
+  assert_contains "a Claude-labelled CanTrust id borrows it too" \
+    "anthropic/claude-sonnet-5.5=claude-sonnet-4-5" "$rows"
 else
   skip "cannot check behavesAs without the settings file and python3"
 fi
@@ -1139,7 +1177,7 @@ err="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb ZC_STATUS=401 \
   ZIM_CLAUDE_API_KEY=sk-live_BAD ZIM_CLAUDE_MODEL=x "$ZC" --version 2>&1 >/dev/null)"
 assert_eq "a rejected environment key exits 2" "2" "$?"
 assert_contains "a rejected environment key says where to rotate" \
-  "Rotate it at https://numes.ai/dashboard/keys" "$err"
+  "Rotate it at https://cantrustai.xyz/dashboard/" "$err"
 
 err="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb ZC_STATUS=000 \
   ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$ZSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
@@ -1147,23 +1185,38 @@ err="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb ZC_STATUS=000 \
   ZIM_CLAUDE_API_KEY=sk-live_TESTKEY ZIM_CLAUDE_MODEL=x "$ZC" --version 2>&1 >/dev/null)"
 assert_eq "an unreachable API exits 2" "2" "$?"
 assert_contains "an unreachable API names the host" \
-  "could not reach https://api.numes.ai/api/v1" "$err"
+  "could not reach https://api.cantrustai.xyz/v1" "$err"
 
-err="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb ZC_MODELS='{"data":[]}' \
+# An empty catalogue is not fatal: the key has already been proven to work, so
+# the wrapper warns and falls back to the default model rather than refusing to
+# start.
+out="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb ZC_CATALOG='{"models":[]}' \
   ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$ZSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
   ZIM_CLAUDE_PROXY_URL="http://127.0.0.1:9" \
-  ZIM_CLAUDE_API_KEY=sk-live_TESTKEY "$ZC" --version 2>&1 >/dev/null)"
-assert_eq "an empty catalog exits 2" "2" "$?"
-assert_contains "an empty catalog says so" "returned no models this key can use" "$err"
+  ZIM_CLAUDE_API_KEY=sk-live_TESTKEY "$ZC" --version 2>/dev/null)"
+assert_eq "an empty catalogue still starts" "0" "$?"
+assert_contains "an empty catalogue falls back to the default model" \
+  "MODEL=deepseek/deepseek-v4.1-flash" "$out"
 
-# /key is the credential probe; a 200 catalog proves nothing because Numes'
-# catalogue route is not the one that reports a bad key.
+# The probe is a real inference call, so a bad key is caught even when the
+# public catalogue answers 200 for everyone.
 err="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
-  ZC_KEY_STATUS=401 ZC_MODELS_STATUS=200 \
+  ZC_PROBE_STATUS=401 ZC_CATALOG_STATUS=200 \
   ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$ZSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
   ZIM_CLAUDE_PROXY_URL="http://127.0.0.1:9" \
   ZIM_CLAUDE_API_KEY=sk-live_BAD ZIM_CLAUDE_MODEL=x "$ZC" --version 2>&1 >/dev/null)"
-assert_eq "a bad key is caught even when the catalog answers 200" "2" "$?"
+assert_eq "a bad key is caught even when the catalogue answers 200" "2" "$?"
+
+# A valid key on an account with no credit is a distinct, actionable failure:
+# telling the user to rotate the key would send them to fix the wrong thing.
+err="$(env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
+  ZC_PROBE_STATUS=402 \
+  ZIM_CLAUDE_BIN="$STUB" ZIM_CLAUDE_STATE_DIR="$ZSTATE" ZIM_CLAUDE_NO_UPDATE=1 \
+  ZIM_CLAUDE_PROXY_URL="http://127.0.0.1:9" \
+  ZIM_CLAUDE_API_KEY=sk-live_TESTKEY ZIM_CLAUDE_MODEL=x "$ZC" --version 2>&1 >/dev/null)"
+assert_eq "an out-of-credit account exits 2" "2" "$?"
+assert_contains "an out-of-credit account is not called a bad key" \
+  "valid but the account has no credit" "$err"
 
 env -i HOME="$SBX" PATH="$ZCURL:/usr/bin:/bin" TERM=dumb \
   ZIM_CLAUDE_BIN=/nonexistent/claude ZIM_CLAUDE_NO_UPDATE=1 \
@@ -1204,17 +1257,17 @@ assert_lacks "the inherited-route warning does not reach stdout" "[zim-claude]" 
 
 section "translation proxy"
 
-# The proxy is the load-bearing piece of the Numes route: Claude Code speaks
-# Anthropic Messages and Numes speaks OpenAI Chat Completions. The test suite
+# The proxy is the load-bearing piece of the CanTrust route: Claude Code speaks
+# Anthropic Messages and CanTrust speaks OpenAI Chat Completions. The test suite
 # is Python (stdlib unittest) and starts a fake upstream plus the real proxy.
-if [[ -f "$REPO/tests/test-numes-proxy.py" ]] && command -v python3 >/dev/null 2>&1; then
-  if out="$(python3 "$REPO/tests/test-numes-proxy.py" 2>&1)"; then
-    pass "translation proxy translates Anthropic <-> Numes"
+if [[ -f "$REPO/tests/test-cantrust-proxy.py" ]] && command -v python3 >/dev/null 2>&1; then
+  if out="$(python3 "$REPO/tests/test-cantrust-proxy.py" 2>&1)"; then
+    pass "translation proxy translates Anthropic <-> CanTrust"
   else
-    fail "translation proxy translates Anthropic <-> Numes" "$out"
+    fail "translation proxy translates Anthropic <-> CanTrust" "$out"
   fi
 else
-  skip "python3 or tests/test-numes-proxy.py missing"
+  skip "python3 or tests/test-cantrust-proxy.py missing"
 fi
 
 # ------------------------------------------------------- proxy venv -------

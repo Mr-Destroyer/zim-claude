@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Run Claude Code against Numes on Windows.
+  Run Claude Code against CanTrust on Windows.
 
 .DESCRIPTION
   Windows counterpart of scripts/zim-claude. Every argument is forwarded
@@ -11,28 +11,36 @@
   described under "the model picker inside Claude Code" below, and it is
   skipped entirely if you pass your own.
 
-  Numes (https://numes.ai) speaks the OpenAI Chat Completions API. Claude Code
-  speaks the Anthropic Messages API, so this wrapper starts the bundled Python
-  translation proxy (zim-claude-numes-proxy.py), points Claude Code at it for
-  this session, and stops it when claude exits. A run:
+  CanTrust (https://cantrustai.xyz) speaks the OpenAI Chat Completions API.
+  Claude Code speaks the Anthropic Messages API, so this wrapper starts the
+  bundled Python translation proxy (zim-claude-cantrust-proxy.py), points
+  Claude Code at it for this session, and stops it when claude exits.
 
-    1. takes a Numes key from the environment, the state dir, or a prompt
-    2. validates it against GET /key and reads the remaining budget
-    3. fetches the tool-capable catalog from GET /models
-    4. lets the user pick a model, showing each model's price (free first)
-    5. writes a session settings file so /model lists every Numes model
+  CanTrust's gateway is text-only: it rejects native tool calling, strips
+  tool_calls from responses, and refuses content arrays, null content and empty
+  content. The proxy therefore drives the tool loop by prompt emulation - tool
+  definitions go into the system prompt, the model answers with a fenced
+  tool_call block, and the proxy turns that back into a real tool_use. A run:
+
+    1. takes a CanTrust key from the environment, the state dir, or a prompt
+    2. validates it with a real inference call (the metadata routes 401 even
+       for a good key, so they cannot be used as a probe)
+    3. fetches the public catalogue from GET /api/models
+    4. lets the user pick a model, showing each model's tier and price
+    5. writes a session settings file so /model lists every CanTrust model
     6. starts the translation proxy on a free loopback port
     7. sets ANTHROPIC_* for this process only, runs claude, stops the proxy
 
     ZIM_CLAUDE_API_KEY            key to use; skips the prompt and the cache
-                                  (NUMES_API_KEY is accepted too)
+                                  (CANTRUST_API_KEY is accepted too)
     ZIM_CLAUDE_MODEL              model id to use; skips the picker
-    ZIM_CLAUDE_BASE_URL           API root (default https://api.numes.ai/api/v1)
+    ZIM_CLAUDE_BASE_URL           API root (default https://api.cantrustai.xyz/v1)
+    ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../api/models)
     ZIM_CLAUDE_BIN                claude executable  (default: claude on PATH)
     ZIM_CLAUDE_STATE_DIR          key cache, last pick and the settings file
     ZIM_CLAUDE_NO_UPDATE=1        never auto-update
-    ZIM_CLAUDE_NO_PICKER=1        do not add Numes models to /model
-    ZIM_CLAUDE_FREE_ONLY=1        only offer models priced $0 in and $0 out
+    ZIM_CLAUDE_NO_PICKER=1        do not add CanTrust models to /model
+    ZIM_CLAUDE_FREE_ONLY=1        only offer models on the free tier
     ZIM_CLAUDE_PROXY_URL          use an existing translation proxy instead of
                                   starting the bundled one
     ZIM_CLAUDE_PYTHON             python interpreter for the proxy
@@ -55,28 +63,32 @@ Set-StrictMode -Version 2.0
 # --- configurable ------------------------------------------------------------
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# Numes' API root. The chat route is /chat/completions; key and catalog live
-# beside it at /key and /models.
+# CanTrust's API root. The chat route is /chat/completions. The catalogue is
+# NOT under it: it lives at /api/models on the bare host, and it is public.
 if ($env:ZIM_CLAUDE_BASE_URL) { $BaseUrl = $env:ZIM_CLAUDE_BASE_URL }
-else { $BaseUrl = 'https://api.numes.ai/api/v1' }
+else { $BaseUrl = 'https://api.cantrustai.xyz/v1' }
 $BaseUrl = $BaseUrl.TrimEnd('/')
+
+if ($env:ZIM_CLAUDE_CATALOG_URL) { $CatalogUrl = $env:ZIM_CLAUDE_CATALOG_URL }
+else { $CatalogUrl = 'https://api.cantrustai.xyz/api/models' }
 
 if ($env:ZIM_CLAUDE_STATE_DIR) { $StateDir = $env:ZIM_CLAUDE_STATE_DIR }
 else { $StateDir = Join-Path $env:USERPROFILE '.local\share\zim-claude' }
 
-$KeyFile      = Join-Path $StateDir 'numes.key'
+$KeyFile      = Join-Path $StateDir 'cantrust.key'
 $LastModel    = Join-Path $StateDir 'last-model'
 $SettingsFile = Join-Path $StateDir 'claude-settings.json'
-$ProxyScript  = Join-Path $SelfDir 'zim-claude-numes-proxy.py'
+$ProxyScript  = Join-Path $SelfDir 'zim-claude-cantrust-proxy.py'
 if (-not (Test-Path -LiteralPath $ProxyScript)) {
   # Running from a checkout rather than an install: the proxy lives in
   # scripts/, one level above windows/.
-  $repoProxy = Join-Path (Split-Path -Parent $SelfDir) 'scripts\zim-claude-numes-proxy'
+  $repoProxy = Join-Path (Split-Path -Parent $SelfDir) 'scripts\zim-claude-cantrust-proxy'
   if (Test-Path -LiteralPath $repoProxy) { $ProxyScript = $repoProxy }
 }
 if ($env:ZIM_CLAUDE_PROXY_BIN) { $ProxyScript = $env:ZIM_CLAUDE_PROXY_BIN }
 
-# The model a fresh install starts on: free, tool-capable, 1M context.
+# The model a fresh install starts on: free tier, 1M context, and the one that
+# followed the emulated tool protocol most reliably in testing.
 $DefaultModel = 'deepseek/deepseek-v4.1-flash'
 
 # All diagnostics go to stderr: `zim-claude -p "x" --output-format json |
@@ -152,7 +164,7 @@ function Read-Secret {
 
 # --- python ------------------------------------------------------------------
 
-# The translation proxy is Python. Numes has no Anthropic Messages route, so
+# The translation proxy is Python. CanTrust has no Anthropic Messages route, so
 # without Python this CLI cannot run; the installer treats it as a prerequisite.
 function Get-PythonCmd {
   foreach ($name in @('python', 'python3', 'py')) {
@@ -175,7 +187,7 @@ function Get-PythonCmd {
 
 $ApiKey = ''
 if ($env:ZIM_CLAUDE_API_KEY) { $ApiKey = ($env:ZIM_CLAUDE_API_KEY -replace '\s', '') }
-elseif ($env:NUMES_API_KEY) { $ApiKey = ($env:NUMES_API_KEY -replace '\s', '') }
+elseif ($env:CANTRUST_API_KEY) { $ApiKey = ($env:CANTRUST_API_KEY -replace '\s', '') }
 $keyFromEnv = -not [string]::IsNullOrEmpty($ApiKey)
 
 if (-not $keyFromEnv -and (Test-Path -LiteralPath $KeyFile)) {
@@ -184,18 +196,22 @@ if (-not $keyFromEnv -and (Test-Path -LiteralPath $KeyFile)) {
 }
 
 # A key from a provider this package no longer routes to cannot work here, and
-# sending it to Numes would read as "your key is broken". Name the real reason.
+# sending it to CanTrust would read as "your key is broken". Name the real reason.
 if ($ApiKey -like 'coa_*') {
-  Write-Die "that is a Coarena key (coa_...), and this package now routes to Numes.
-       Create a Numes key at https://numes.ai/dashboard/keys."
+  Write-Die "that is a Coarena key (coa_...), and this package now routes to CanTrust.
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/."
 }
 if ($ApiKey -like 'tj_*') {
   Write-Die "that is a Token Juice key (tj_...), and this package does not route there.
-       Create a Numes key at https://numes.ai/dashboard/keys."
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/."
 }
 if ($ApiKey -like 'thk_*') {
-  Write-Die "that is a TokenHarbor key (thk_...), and this package now routes to Numes.
-       Create a Numes key at https://numes.ai/dashboard/keys."
+  Write-Die "that is a TokenHarbor key (thk_...), and this package now routes to CanTrust.
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/."
+}
+if ($ApiKey -like 'sk-ant-*') {
+  Write-Die "that is an Anthropic key (sk-ant-...), and this package routes to CanTrust.
+       Create a CanTrust key at https://cantrustai.xyz/dashboard/."
 }
 
 # The same rule for the API root: pointing zim-claude at a provider this
@@ -203,24 +219,35 @@ if ($ApiKey -like 'thk_*') {
 if ($env:ZIM_CLAUDE_BASE_URL -and
     ($env:ZIM_CLAUDE_BASE_URL -like '*coarena*' -or
      $env:ZIM_CLAUDE_BASE_URL -like '*tokenjuice*' -or
-     $env:ZIM_CLAUDE_BASE_URL -like '*tokenharbor*')) {
+     $env:ZIM_CLAUDE_BASE_URL -like '*tokenharbor*' -or
+     $env:ZIM_CLAUDE_BASE_URL -like '*numes*')) {
   Write-Die "ZIM_CLAUDE_BASE_URL names a provider this package no longer routes to.
-       Clear ZIM_CLAUDE_BASE_URL to use Numes (https://api.numes.ai/api/v1)."
+       Clear ZIM_CLAUDE_BASE_URL to use CanTrust (https://api.cantrustai.xyz/v1)."
 }
 
-# --- talking to Numes --------------------------------------------------------
+# --- talking to CanTrust -----------------------------------------------------
 
 $script:HttpCode = 0
 $script:HttpBody = ''
 
 function Invoke-Api {
-  param([string]$Path)
+  param([string]$Path, [string]$Method = 'GET', [string]$Body = '')
   $script:HttpCode = 0
   $script:HttpBody = ''
+  $params = @{
+    Uri             = "$BaseUrl$Path"
+    UseBasicParsing = $true
+    TimeoutSec      = 60
+    Headers         = @{ Authorization = "Bearer $ApiKey"; Accept = 'application/json' }
+    Method          = $Method
+    ErrorAction     = 'Stop'
+  }
+  if ($Body) {
+    $params['Body'] = $Body
+    $params['ContentType'] = 'application/json'
+  }
   try {
-    $r = Invoke-WebRequest -Uri "$BaseUrl$Path" -UseBasicParsing -TimeoutSec 20 `
-           -Headers @{ Authorization = "Bearer $ApiKey"; Accept = 'application/json' } `
-           -ErrorAction Stop
+    $r = Invoke-WebRequest @params
     $script:HttpCode = [int]$r.StatusCode
     $script:HttpBody = [string]$r.Content
   } catch {
@@ -237,49 +264,41 @@ function Invoke-Api {
   }
 }
 
+# The catalogue is public and lives on the bare host, so it is fetched without
+# a key. A failure here is not fatal: the picker falls back to the default.
+function Get-Catalog {
+  $script:HttpCode = 0
+  $script:HttpBody = ''
+  try {
+    $r = Invoke-WebRequest -Uri $CatalogUrl -UseBasicParsing -TimeoutSec 20 `
+           -Headers @{ Accept = 'application/json' } -ErrorAction Stop
+    $script:HttpCode = [int]$r.StatusCode
+    $script:HttpBody = [string]$r.Content
+  } catch {
+    $resp = $null
+    try { $resp = $_.Exception.Response } catch { $resp = $null }
+    if ($resp) {
+      try { $script:HttpCode = [int]$resp.StatusCode } catch { $script:HttpCode = 0 }
+    }
+  }
+  return ($script:HttpCode -eq 200)
+}
+
 function Convert-Number {
   param($Value)
   if ($null -eq $Value) { return $null }
   try { return [double]$Value } catch { return $null }
 }
 
-function Format-Money {
-  param($Value, [string]$Currency)
-  $number = Convert-Number $Value
-  if ($null -eq $number) { return '' }
-  if ($Currency -eq 'BTC') { return ('{0:g} sats' -f $number) }
-  return ('${0:0.00}' -f $number)
-}
-
-function Get-BudgetLine {
-  param([string]$Json)
-  if ([string]::IsNullOrEmpty($Json)) { return '' }
-  try { $obj = $Json | ConvertFrom-Json } catch { return '' }
-  $d = Get-Prop $obj 'data'
-  if ($null -eq $d) { return '' }
-  $currency = Get-Prop $d 'billing_currency'
-  if (-not $currency) { $currency = 'USD' }
-  if ((Get-Prop $d 'disabled') -eq $true) { return 'key disabled' }
-  $limit = Get-Prop $d 'limit'
-  $remaining = Get-Prop $d 'limit_remaining'
-  $usage = Get-Prop $d 'usage'
-  if ($null -ne $limit -and $null -ne $remaining) {
-    return ((Format-Money $remaining $currency) + ' of ' +
-            (Format-Money $limit $currency) + ' left')
-  }
-  if ($null -ne $usage) {
-    return ((Format-Money $usage $currency) + ' used')
-  }
-  return ''
-}
-
+# CanTrust prices per million tokens and marks each model "free" or "paid". The
+# tier is what the user is really choosing between, so it leads.
 function Get-PriceLabel {
-  param($Prompt, $Completion)
+  param($Tier, $Prompt, $Completion)
+  if ($Tier -eq 'free') { return 'free' }
   $p = Convert-Number $Prompt
   $c = Convert-Number $Completion
-  if ($null -eq $p -or $null -eq $c) { return '?' }
-  if ($p -eq 0 -and $c -eq 0) { return 'free' }
-  return ('${0:0.####}/${1:0.####} per M' -f ($p * 1000000), ($c * 1000000))
+  if ($null -eq $p -or $null -eq $c) { return 'paid' }
+  return ('${0:0.####}/${1:0.####} per M' -f $p, $c)
 }
 
 function Get-CtxLabel {
@@ -291,11 +310,14 @@ function Get-CtxLabel {
   return ('{0:0}' -f $n)
 }
 
+# CanTrust's catalogue is a JSON object with a "models" array. Only text models
+# that are actually listed are offered: the catalogue also advertises image
+# models, which Claude Code cannot drive.
 function Get-Models {
   param([string]$Json)
   if ([string]::IsNullOrEmpty($Json)) { return @() }
   try { $obj = $Json | ConvertFrom-Json } catch { return @() }
-  $data = Get-Prop $obj 'data'
+  $data = Get-Prop $obj 'models'
   if ($null -eq $data) { return @() }
 
   $freeOnly = $env:ZIM_CLAUDE_FREE_ONLY -eq '1'
@@ -303,70 +325,85 @@ function Get-Models {
   foreach ($m in $data) {
     $id = [string](Get-Prop $m 'id')
     if ([string]::IsNullOrEmpty($id)) { continue }
+    $kind = [string](Get-Prop $m 'kind')
+    if ($kind -and $kind -ne 'text') { continue }
+    if ((Get-Prop $m 'listed') -eq $false) { continue }
+    $tier = [string](Get-Prop $m 'tier')
+    if ($freeOnly -and $tier -ne 'free') { continue }
     $name = [string](Get-Prop $m 'name')
     if ([string]::IsNullOrEmpty($name)) { $name = $id }
-    $ctx = Get-Prop $m 'context_length'
-    $maxOut = Get-Prop $m 'maximum_output_length'
-    if (-not $maxOut) { $maxOut = Get-Prop $m 'maximum_output_tokens' }
+    $ctx = Get-Prop $m 'contextLength'
+    $maxOut = Get-Prop $m 'maxCompletionTokens'
     $pricing = Get-Prop $m 'pricing'
-    $prompt = Get-Prop $pricing 'prompt'
-    $completion = Get-Prop $pricing 'completion'
+    $prompt = Get-Prop $pricing 'inputPerMToken'
+    $completion = Get-Prop $pricing 'outputPerMToken'
     $p = Convert-Number $prompt
     $c = Convert-Number $completion
     $total = 999999999
     if ($null -ne $p -and $null -ne $c) { $total = $p + $c }
-    if ($freeOnly -and $total -ne 0) { continue }
+    $rank = 1
+    if ($tier -eq 'free') { $rank = 0 }
     $rows.Add([pscustomobject]@{
-      Id           = $id
-      Name         = $name
-      Context      = [string]$ctx
-      MaxOutput    = [string]$maxOut
-      PriceLabel   = (Get-PriceLabel $prompt $completion)
-      CtxLabel     = (Get-CtxLabel $ctx)
-      SortPrice    = $total
+      Id         = $id
+      Name       = $name
+      Context    = [string]$ctx
+      MaxOutput  = [string]$maxOut
+      Tier       = $tier
+      PriceLabel = (Get-PriceLabel $tier $prompt $completion)
+      CtxLabel   = (Get-CtxLabel $ctx)
+      Rank       = $rank
+      SortPrice  = $total
     })
   }
-  return @($rows | Sort-Object SortPrice, Id)
+  return @($rows | Sort-Object Rank, SortPrice, Id)
 }
 
-# --- validate the key and fetch the catalog ----------------------------------
+# --- validate the key and fetch the catalogue --------------------------------
 
 $prevBaseUrl = [Environment]::GetEnvironmentVariable('ANTHROPIC_BASE_URL', 'Process')
 $attempt = 0
-$limitsBody = ''
+
+# CanTrust has no usable credential probe. Every metadata route (/api/me,
+# /api/keys, /api/credits/balance) answers 401 "Invalid or expired token" even
+# for a key that works perfectly on /v1/chat/completions, so probing one of
+# them would reject every valid key. The only honest test is a real inference
+# call: one token, on the default free model.
+function Test-ApiKey {
+  param([string]$Model)
+  $body = '{"model":"' + $Model + '","messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
+  Invoke-Api -Path '/chat/completions' -Method 'POST' -Body $body
+}
 
 while ($true) {
   if ([string]::IsNullOrEmpty($ApiKey)) {
     if (-not (Test-Interactive)) {
-      Write-Die "a Numes API key is required.
-       Get one at https://numes.ai/dashboard/keys, then either paste it when
-       prompted, or set NUMES_API_KEY and re-run."
+      Write-Die "a CanTrust API key is required.
+       Get one at https://cantrustai.xyz/dashboard/, then either paste it when
+       prompted, or set CANTRUST_API_KEY and re-run."
     }
-    Write-Info "Numes API key - create one at https://numes.ai/dashboard/keys"
+    Write-Info "CanTrust API key - create one at https://cantrustai.xyz/dashboard/"
     $ApiKey = Read-Secret '  paste it here (input is hidden): '
     if ([string]::IsNullOrEmpty($ApiKey)) {
-      Write-Die "a Numes API key is required.
-       Get one at https://numes.ai/dashboard/keys, then either paste it when
-       prompted, or set NUMES_API_KEY and re-run."
+      Write-Die "a CanTrust API key is required.
+       Get one at https://cantrustai.xyz/dashboard/, then either paste it when
+       prompted, or set CANTRUST_API_KEY and re-run."
     }
   }
 
-  # /key is the credential probe and the only budget figure an inference key
-  # may read (/credits needs a management key).
-  Invoke-Api -Path '/key'
+  Test-ApiKey -Model $DefaultModel
 
-  if ($script:HttpCode -eq 200) { $limitsBody = $script:HttpBody; break }
+  if ($script:HttpCode -eq 200) { break }
 
   if ($script:HttpCode -eq 401 -or $script:HttpCode -eq 403) {
     if ($keyFromEnv) {
-      Write-Die "Numes rejected ZIM_CLAUDE_API_KEY (HTTP $($script:HttpCode)).
-       Rotate it at https://numes.ai/dashboard/keys."
+      Write-Die "CanTrust rejected ZIM_CLAUDE_API_KEY (HTTP $($script:HttpCode)).
+       Rotate it at https://cantrustai.xyz/dashboard/."
     }
     $attempt = $attempt + 1
-    Write-Warn "Numes rejected that key (HTTP $($script:HttpCode))."
+    Write-Warn "CanTrust rejected that key (HTTP $($script:HttpCode))."
     if ($attempt -ge 3) {
       Write-Die "giving up after 3 rejected keys.
-       Create or rotate one at https://numes.ai/dashboard/keys."
+       Create or rotate one at https://cantrustai.xyz/dashboard/."
     }
     Remove-Item -LiteralPath $KeyFile -ErrorAction SilentlyContinue
     $ApiKey = ''
@@ -374,11 +411,15 @@ while ($true) {
   }
 
   if ($script:HttpCode -eq 402) {
-    Write-Die "Numes cannot fund this request: the account is on a funding hold.
-       Add credits at https://numes.ai/dashboard/billing, or use a free model."
+    # The key is valid; the account is out of credit. Saying "invalid key"
+    # would send the user to rotate a key that is fine.
+    Write-Die "this CanTrust key is valid but the account has no credit left.
+       $($script:HttpBody)
+       Top up at https://cantrustai.xyz/dashboard/, or use a free model."
   }
   if ($script:HttpCode -eq 429) {
-    Write-Die "Numes is rate-limiting this key (HTTP 429). Wait a moment and retry."
+    Write-Die "CanTrust is rate-limiting this key (HTTP 429, 60 requests/minute).
+       Wait a moment and retry."
   }
   if ($script:HttpCode -eq 0) {
     Write-Die "could not reach $BaseUrl.
@@ -386,18 +427,9 @@ while ($true) {
        somewhere else."
   }
 
-  Write-Die "$BaseUrl/key answered HTTP $($script:HttpCode).
+  Write-Die "$BaseUrl/chat/completions answered HTTP $($script:HttpCode).
        $($script:HttpBody)"
 }
-
-# A disabled key is valid-looking but useless; say so before the picker.
-try {
-  $keyData = ($limitsBody | ConvertFrom-Json).data
-  if ((Get-Prop $keyData 'disabled') -eq $true) {
-    Write-Die "this Numes key is disabled.
-       Enable or create one at https://numes.ai/dashboard/keys."
-  }
-} catch { }
 
 # Cache the key the user typed, so the prompt is a first-run cost and not a
 # per-session tax. A key from the environment is never written to disk.
@@ -409,34 +441,26 @@ if (-not $keyFromEnv) {
   try { icacls $KeyFile /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null } catch { }
 }
 
-# The catalogue is filtered to text models that call tools. The sort puts the
-# genuinely free models first. If the key can see no tool-capable model, retry
-# unfiltered and warn rather than showing an empty menu.
-Invoke-Api -Path '/models?output_modalities=text&supported_parameters=tools&sort=pricing-low-to-high'
-if ($script:HttpCode -eq 0) {
-  Write-Die "could not reach $BaseUrl/models.
-       Check your connection, or set ZIM_CLAUDE_BASE_URL."
-}
-if ($script:HttpCode -ne 200) {
-  Write-Die "$BaseUrl/models answered HTTP $($script:HttpCode).
-       $($script:HttpBody)"
+# The catalogue is public. A failure here is not fatal: the key has already
+# been proven to work, so fall back to the default model rather than refusing
+# to start.
+if (-not (Get-Catalog)) {
+  Write-Warn "could not read the model catalogue at $CatalogUrl; using $DefaultModel."
+  $script:HttpBody = ''
 }
 
 $models = @(Get-Models -Json $script:HttpBody)
 if ($models.Count -eq 0) {
-  Write-Warn "no tool-capable models matched; retrying the catalogue without the tools filter."
-  Invoke-Api -Path '/models?output_modalities=text&sort=pricing-low-to-high'
-  if ($script:HttpCode -eq 200) {
-    $models = @(Get-Models -Json $script:HttpBody)
-  }
-}
-if ($models.Count -eq 0) {
   if ($env:ZIM_CLAUDE_FREE_ONLY -eq '1') {
-    Write-Die "no free tool-capable models are listed for this key.
-       Unset ZIM_CLAUDE_FREE_ONLY to see the paid catalogue."
+    Write-Die "no free text models are listed in the catalogue.
+       Unset ZIM_CLAUDE_FREE_ONLY to see the paid models."
   }
-  Write-Die "$BaseUrl/models returned no models this key can use.
-       $($script:HttpBody)"
+  Write-Warn "the catalogue listed no usable text models; using $DefaultModel."
+  $models = @([pscustomobject]@{
+    Id = $DefaultModel; Name = $DefaultModel; Context = '1048576'
+    MaxOutput = '131072'; Tier = 'free'; PriceLabel = 'free'
+    CtxLabel = '1.0M'; Rank = 0; SortPrice = 0
+  })
 }
 
 # --- the model picker --------------------------------------------------------
@@ -446,8 +470,12 @@ if ($env:ZIM_CLAUDE_MODEL) {
   $known = $false
   foreach ($m in $models) { if ($m.Id -eq $Model) { $known = $true } }
   if (-not $known) {
-    Write-Warn "$Model is not in the tool-capable catalogue this key can see; using it anyway."
+    Write-Warn "$Model is not in the catalogue; using it anyway."
   }
+} elseif ($models.Count -eq 1) {
+  # A one-item menu is noise, and it would block a non-interactive run for an
+  # answer that has only one possibility. Take it.
+  $Model = $models[0].Id
 } else {
   if (-not (Test-Interactive)) {
     Write-Die "no console to choose a model on.
@@ -467,14 +495,12 @@ if ($env:ZIM_CLAUDE_MODEL) {
   }
 
   $freeCount = 0
-  foreach ($m in $models) { if ($m.PriceLabel -eq 'free') { $freeCount = $freeCount + 1 } }
+  foreach ($m in $models) { if ($m.Tier -eq 'free') { $freeCount = $freeCount + 1 } }
 
-  $budget = Get-BudgetLine -Json $limitsBody
-  $summary = "$($models.Count) tool-capable"
+  $summary = "$($models.Count) text models"
   if ($freeCount -gt 0) { $summary = "$summary, $freeCount free" }
   if ($env:ZIM_CLAUDE_FREE_ONLY -eq '1') { $summary = 'free models only' }
-  if ($budget) { Write-Info "models on $BaseUrl - $summary - $budget" }
-  else { Write-Info "models on $BaseUrl - $summary" }
+  Write-Info "models on $BaseUrl - $summary"
 
   for ($i = 0; $i -lt $models.Count; $i++) {
     [Console]::Error.WriteLine(("  {0,2}) {1,-46} {2,-24} {3,-16} {4}" -f
@@ -504,14 +530,14 @@ Set-Content -LiteralPath $LastModel -Value $Model -Encoding ASCII
 # --- the model picker inside Claude Code -------------------------------------
 #
 # `/model` lists Claude Code's built-in lineup, which knows nothing about
-# Numes' ids. The modelPicker settings key lists any id, in any order, under
+# CanTrust's ids. The modelPicker settings key lists any id, in any order, under
 # any label, with no filter. The file is passed with --settings for this
 # session only; nothing is written to the user's own settings.json.
 #
 # behavesAs is set on every row: even anthropic/claude-* is not an id Claude
 # Code's own catalog knows, so without it the unrecognized-model warning and
 # the 1M assumption return. It borrows client-side handling without changing
-# the id sent to Numes; the real window comes from
+# the id sent to CanTrust; the real window comes from
 # CLAUDE_CODE_AUTO_COMPACT_WINDOW below.
 $BehavesAs = 'claude-sonnet-4-5'
 $settingsWritten = $false
@@ -541,9 +567,10 @@ if ($env:ZIM_CLAUDE_NO_PICKER -ne '1') {
 
 # --- the translation proxy ---------------------------------------------------
 #
-# Claude Code sends Anthropic Messages; Numes accepts OpenAI Chat Completions.
-# The proxy translates both directions, including native tool calls and SSE.
-# It listens on loopback only, on a port the OS picks, for this session.
+# Claude Code sends Anthropic Messages; CanTrust accepts OpenAI Chat Completions
+# and nothing else. The proxy translates both directions, including the
+# prompt-emulated tool loop and SSE. It listens on loopback only, on a port the
+# OS picks, for this session.
 
 $script:ProxyBase = ''
 if ($env:ZIM_CLAUDE_PROXY_URL) { $script:ProxyBase = $env:ZIM_CLAUDE_PROXY_URL.TrimEnd('/') }
@@ -567,7 +594,7 @@ function Start-TranslationProxy {
   if (-not [string]::IsNullOrEmpty($script:ProxyBase)) { return $true }
 
   if (-not (Test-Path -LiteralPath $ProxyScript)) {
-    Write-Warn "the Numes translation proxy is missing: $ProxyScript"
+    Write-Warn "the CanTrust translation proxy is missing: $ProxyScript"
     Write-Warn "  Re-run win-install.bat."
     return $false
   }
@@ -578,7 +605,7 @@ function Start-TranslationProxy {
     $py = Get-PythonCmd
   }
   if (-not $py) {
-    Write-Warn "python 3.8+ is required for the Numes translation proxy."
+    Write-Warn "python 3.8+ is required for the CanTrust translation proxy."
     Write-Warn "  Install Python from https://python.org, then re-run."
     return $false
   }
@@ -587,10 +614,10 @@ function Start-TranslationProxy {
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
   }
 
-  $script:portFile = Join-Path $StateDir ("numes-port-" + $PID + ".txt")
+  $script:portFile = Join-Path $StateDir ("cantrust-port-" + $PID + ".txt")
   Remove-Item -LiteralPath $script:portFile -ErrorAction SilentlyContinue
-  $outLog = Join-Path $StateDir ("numes-proxy-" + $PID + ".out.log")
-  $errLog = Join-Path $StateDir ("numes-proxy-" + $PID + ".err.log")
+  $outLog = Join-Path $StateDir ("cantrust-proxy-" + $PID + ".out.log")
+  $errLog = Join-Path $StateDir ("cantrust-proxy-" + $PID + ".err.log")
 
   $maxOut = '0'
   foreach ($m in $models) { if ($m.Id -eq $Model -and $m.MaxOutput) { $maxOut = $m.MaxOutput } }
@@ -602,6 +629,7 @@ function Start-TranslationProxy {
     '--port-file', (Quote-Arg $script:portFile),
     '--model', (Quote-Arg $Model),
     '--upstream', (Quote-Arg $BaseUrl),
+    '--catalog', (Quote-Arg $CatalogUrl),
     '--max-output', $maxOut,
     '--parent-pid', "$PID"
   )
@@ -611,7 +639,7 @@ function Start-TranslationProxy {
       -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
       -WindowStyle Hidden -PassThru
   } catch {
-    Write-Warn "could not start the Numes translation proxy: $_"
+    Write-Warn "could not start the CanTrust translation proxy: $_"
     return $false
   }
 
@@ -629,7 +657,7 @@ function Start-TranslationProxy {
     $portText = ((Get-Content -LiteralPath $script:portFile -Raw -ErrorAction SilentlyContinue) -replace '\s', '')
   }
   if (-not ($portText -match '^[0-9]+$')) {
-    Write-Warn "the Numes translation proxy did not start."
+    Write-Warn "the CanTrust translation proxy did not start."
     foreach ($log in @($errLog, $outLog)) {
       if (Test-Path -LiteralPath $log) {
         Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue |
@@ -644,7 +672,7 @@ function Start-TranslationProxy {
   try {
     Invoke-WebRequest -Uri "$($script:ProxyBase)/health" -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop | Out-Null
   } catch {
-    Write-Warn "the Numes translation proxy failed its health check."
+    Write-Warn "the CanTrust translation proxy failed its health check."
     Stop-ProxyProcess
     return $false
   }
@@ -653,7 +681,7 @@ function Start-TranslationProxy {
 
 $proxyStarted = Start-TranslationProxy
 if (-not $proxyStarted) {
-  Write-Die "cannot start the Numes translation proxy."
+  Write-Die "cannot start the CanTrust translation proxy."
 }
 
 # --- hand off ----------------------------------------------------------------
@@ -677,8 +705,8 @@ Write-Info "model: $Model"
 [Environment]::SetEnvironmentVariable('ANTHROPIC_MODEL', $Model, 'Process')
 
 # Claude Code names its background and /model-picker calls after Anthropic
-# tiers. There is no reason to let those names reach Numes, which has no such
-# ids, so point every tier at the model that was chosen.
+# tiers. There is no reason to let those names reach CanTrust, which has no
+# such ids, so point every tier at the model that was chosen.
 foreach ($tier in @('ANTHROPIC_SMALL_FAST_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
                     'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL')) {
   [Environment]::SetEnvironmentVariable($tier, $Model, 'Process')
@@ -691,10 +719,10 @@ foreach ($tier in @('ANTHROPIC_SMALL_FAST_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL
 
 # --- the context window ------------------------------------------------------
 #
-# Claude Code has no catalog entry for a Numes id, so it assumes a 1M-token
-# window. Several catalogue models are 128k or 200k. Left alone, auto-compact
-# would wait for 1M tokens of history and the request would 400 on length long
-# before that. The number comes from the catalog's own context_length.
+# Claude Code has no catalogue entry for a CanTrust id, so it assumes a
+# 1M-token window. Some catalogue models are 262k. Left alone, auto-compact
+# would wait for 1M tokens of history and the request would fail on length long
+# before that. The number comes from the catalogue's own contextLength.
 $ctx = ''
 foreach ($m in $models) { if ($m.Id -eq $Model) { $ctx = $m.Context } }
 if (-not [string]::IsNullOrEmpty($ctx)) {
@@ -717,7 +745,7 @@ foreach ($a in $ClaudeArgs) {
 
 $forward = @()
 if ($userHasSettings) {
-  Write-Warn "your --settings wins; Numes models will not be added to /model"
+  Write-Warn "your --settings wins; CanTrust models will not be added to /model"
 } elseif ($settingsWritten -and (Test-Path -LiteralPath $SettingsFile)) {
   $forward += @('--settings', $SettingsFile)
 }
