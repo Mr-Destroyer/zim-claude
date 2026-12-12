@@ -6,8 +6,6 @@
 #   ./install.sh --uninstall    remove what this installer created
 #   ./install.sh --force        overwrite files you have hand-edited (still backs up)
 #   ./install.sh --no-rc        don't touch ~/.bashrc
-#   ./install.sh --start        start the LiteLLM proxy when done
-#   ./install.sh --no-venv      never build the proxy virtualenv
 #   ./install.sh --port N       use port N instead of auto-detecting one
 #   ./install.sh --help
 #
@@ -22,8 +20,7 @@ SRC_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 # directory outside this checkout: ~/tokenjuice/. That is the LiteLLM route,
 # kept for other harnesses on the machine and for anyone with a Token Juice key
 # of their own — zim-claude itself no longer uses it (Token Juice is down, see
-# the notice at the end of the install). start-litellm.sh ships verbatim and
-# its built-in defaults point at exactly these locations, so the two must agree.
+# the notice at the end of the install).
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 
@@ -40,15 +37,6 @@ STATE_FILE="$STATE_DIR/installed.tsv"
 BACKUP_ROOT="$STATE_DIR/backups"
 UPDATE_CONF="$STATE_DIR/update.conf"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-
-# The proxy gets its OWN virtualenv, built here rather than pip-installed into
-# the system Python — no distro-flag override, nothing to activate by hand.
-# scripts/start-litellm.sh ships verbatim and looks for exactly this path, so
-# the two files must agree on it (and neither may hardcode $HOME).
-PROXY_VENV="$STATE_DIR/venv"
-PROXY_PY="$PROXY_VENV/bin/python"
-PROXY_LITELLM="$PROXY_VENV/bin/litellm"
-REQ_STAMP="$PROXY_VENV/.litellm-req"
 
 ENVD_DIR="$HOME/.config/environment.d"
 ENVD_CONF="$ENVD_DIR/zim-claude.conf"
@@ -75,7 +63,7 @@ PROXY_PORT_CHOSEN=""
 PROFILE_TOKEN_EFFECTIVE=""
 
 # --- flags -------------------------------------------------------------------
-DRY_RUN=0 UNINSTALL=0 FORCE=0 TOUCH_RC=1 DO_START=0 DO_VENV=1
+DRY_RUN=0 UNINSTALL=0 FORCE=0 TOUCH_RC=1
 PROXY_PORT=""
 
 usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -86,8 +74,7 @@ while (($#)); do
     --uninstall) UNINSTALL=1 ;;
     --force)     FORCE=1 ;;
     --no-rc)     TOUCH_RC=0 ;;
-    --start)     DO_START=1 ;;
-    --no-venv)   DO_VENV=0 ;;
+    --no-rc)     TOUCH_RC=0 ;;
     --port)
       [[ $# -ge 2 ]] || { printf -- '--port needs a value\n\n' >&2; usage >&2; exit 2; }
       PROXY_PORT="$2"; shift ;;
@@ -314,7 +301,7 @@ install_config_yaml() {
 # scripted install. Nothing is read from this checkout any more: Token Juice's
 # unlimited quota ended, so config/token is deliberately not loaded (the file
 # stays — it is public by design), and a missing key is NOT an error. The
-# wrapper routes to CanTrust and asks for its own key on first run.
+# wrapper routes to DeepAI and asks for its own key on first run.
 #
 # One thing is repaired, with a backup: a profile aimed at the local proxy whose
 # base URL names a port that rejects its own token. That is a real machine —
@@ -384,7 +371,7 @@ install_config_env() {
 
   if [[ -z "$token" ]]; then
     # No credential anywhere. Not an error any more: the proxy is optional and
-    # zim-claude asks for its own CanTrust key on first run. Anyone who wants the
+    # zim-claude asks for its own DeepAI key on first run. Anyone who wants the
     # proxy route can export ZIM_CLAUDE_TOKEN=tj_… and re-run. Returning 0 matters —
     # the background auto-updater installs with stdin closed, so a failure here
     # would abort every upgrade on a machine without a profile.
@@ -393,7 +380,7 @@ install_config_env() {
       return 0
     fi
     say "no Token Juice key in $ENV_FILE or ZIM_CLAUDE_TOKEN — skipping the profile"
-    say "  (the proxy profile is optional; zim-claude itself routes to CanTrust)"
+    say "  (the proxy profile is optional; zim-claude itself routes to DeepAI)"
     return 0
   fi
 
@@ -567,138 +554,17 @@ ask_yes() {
   esac
 }
 
-# ask_consent <name> <what> — prompt only; 0 if the user agreed.
-#
-# Unlike ask_yes this never runs anything and never fails an install: it only
-# asks permission for a step that is optional (building the proxy venv). With
-# no controlling terminal it DECLINES — a `curl | bash` run must not silently
-# download a few hundred megabytes of wheels, so a piped install skips the venv
-# and says how to get it. The plain answer still works with no flag at all.
-ask_consent() {
-  local name="$1" what="$2" reply=""
-
-  if ! { exec 3</dev/tty; } 2>/dev/null; then
-    warn "no terminal to ask about $name — skipping."
-    warn "  $what"
-    return 1
-  fi
-
-  printf '\033[33m[!]\033[0m %s — %s\n      [y/N] ' "$name" "$what" >&2
-  read -r reply <&3 || reply=""
-  exec 3<&-
-  case "$reply" in
-    [yY]|[yY][eE][sS]) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-# --- the proxy's own virtualenv ----------------------------------------------
-
-# Two floors in these pins are load-bearing. Do not lower them.
-#
-#   litellm[proxy]>=1.100.1 — older litellm only served Anthropic /v1/messages
-#     for provider == anthropic. This proxy registers its models as openai/*,
-#     so the one route Claude Code actually uses returned 500 while
-#     /v1/chat/completions kept working — a proxy that looks healthy.
-#   uvloop>=0.22.1 — litellm hardcodes uvicorn's loop to uvloop on Linux
-#     (litellm/proxy/proxy_cli.py, no flag or env var overrides it). uvloop
-#     below 0.22 imports BaseDefaultEventLoopPolicy, which Python 3.14 removed,
-#     so the proxy dies at startup and never binds its port.
-LITELLM_REQ='litellm[proxy]>=1.100.1 uvloop>=0.22.1'
-
-proxy_venv_has_litellm() { [[ -x "$PROXY_LITELLM" ]]; }
-
-build_proxy_venv() {   # create the venv and install litellm into it
-  run mkdir -p -- "$STATE_DIR"
-  run chmod 700 -- "$STATE_DIR"
-  say "creating virtualenv: $PROXY_VENV"
-  run python3 -m venv "$PROXY_VENV"
-
-  if (( DRY_RUN )); then
-    printf '    would: %s -m pip install %s\n' "$PROXY_PY" "$LITELLM_REQ"
-    return 0
-  fi
-
-  # Check the venv came out usable before leaning on it. This function is
-  # reached through a `|| ...` at its call site, so `set -e` does not apply
-  # inside it — an unchecked failure here would fall through to a pip error
-  # about a missing interpreter instead of saying what actually went wrong.
-  if [[ ! -x "$PROXY_PY" ]]; then
-    err "python3 -m venv did not produce $PROXY_PY"
-    return 1
-  fi
-
-  # Upgrade pip first: an old pip on a brand-new Python can fail to find a
-  # wheel it should have. Never fatal — the install below is the real step.
-  "$PROXY_PY" -m pip install --quiet --disable-pip-version-check --upgrade pip || true
-
-  # shellcheck disable=SC2086  # LITELLM_REQ is a deliberate two-package list
-  if "$PROXY_PY" -m pip install --quiet --disable-pip-version-check $LITELLM_REQ </dev/null; then
-    proxy_venv_has_litellm || { err "pip finished but $PROXY_LITELLM is missing"; return 1; }
-    printf '%s\n' "$LITELLM_REQ" >"$REQ_STAMP"
-    ok "litellm installed into $PROXY_VENV"
-    return 0
-  fi
-  err "could not install litellm into $PROXY_VENV"
-  return 1
-}
-
-# Called only when no litellm exists anywhere. Idempotent: a venv that already
-# has litellm is reported and left alone, so re-running install.sh never
-# rebuilds it.
-ensure_proxy_venv() {
-  if (( ! DO_VENV )); then
-    # Not a prereq failure: the proxy is optional, and --no-venv is what the
-    # background updater passes on purpose.
-    warn "proxy virtualenv disabled (--no-venv), and no litellm is installed."
-    warn "  the proxy cannot start until you install one:"
-    warn "    pipx install 'litellm[proxy]'"
-    return 1
-  fi
-
-  if proxy_venv_has_litellm; then
-    say "found litellm: $PROXY_LITELLM (existing virtualenv)"
-    return 0
-  fi
-
-  if ! python3 -m venv --help >/dev/null 2>&1; then
-    # Debian/Ubuntu split venv out of the interpreter package, so `python3 -m
-    # venv` can be missing on a system that has python3 and pip. Name the fix
-    # for this platform rather than failing with a bare traceback.
-    warn "python3 has no venv module, so the proxy virtualenv cannot be built."
-    case "$(pkg_manager)" in
-      apt) warn "    sudo apt install python3-venv" ;;
-      *)   warn "    install your platform's python3-venv package" ;;
-    esac
-    warn "  or install litellm yourself: pipx install 'litellm[proxy]'"
-    return 1
-  fi
-
-  # A `curl | bash` run has no terminal: ask_consent declines and the install
-  # still succeeds for the CLI side. That is the deliberate trade — an
-  # unattended run must not download litellm's dependency tree unasked.
-  if ! ask_consent "LiteLLM proxy virtualenv" \
-       "install litellm + uvloop into $PROXY_VENV (downloads a few hundred MB)"; then
-    warn "skipping the proxy virtualenv."
-    warn "  the CLI works, but the proxy on :$PROXY_PORT_DEFAULT has no litellm to run."
-    warn "  build it later with:  ./install.sh"
-    return 1
-  fi
-
-  build_proxy_venv || { PREREQ_FAILED=1; return 1; }
-}
-
 check_prereqs() {
   local t
   for t in bash curl base64; do
     command -v "$t" >/dev/null 2>&1 || { err "required tool missing: $t"; PREREQ_FAILED=1; }
   done
 
-  # python3 is load-bearing for the CanTrust route, not just for the optional
-  # LiteLLM proxy: Claude Code speaks Anthropic Messages and CanTrust speaks OpenAI
+  # python3 is load-bearing for the DeepAI route, not just for the optional
+  # LiteLLM proxy: Claude Code speaks Anthropic Messages and DeepAI speaks OpenAI
   # Chat Completions, so the per-session translation proxy is Python.
   if ! command -v python3 >/dev/null 2>&1; then
-    err "python3 is required for the CanTrust translation proxy, and it is not on PATH."
+    err "python3 is required for the DeepAI translation proxy, and it is not on PATH."
     case "$(pkg_manager)" in
       apt)    warn "    sudo apt install python3" ;;
       pacman) warn "    sudo pacman -S python" ;;
@@ -707,7 +573,7 @@ check_prereqs() {
     esac
     PREREQ_FAILED=1
   elif ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
-    err "python3 is too old for the CanTrust translation proxy (need 3.8+): $(python3 --version 2>&1)"
+    err "python3 is too old for the DeepAI translation proxy (need 3.8+): $(python3 --version 2>&1)"
     PREREQ_FAILED=1
   else
     say "found python3: $(command -v python3)"
@@ -740,25 +606,6 @@ check_prereqs() {
       fi
     else
       PREREQ_FAILED=1
-    fi
-  fi
-
-  if command -v litellm >/dev/null 2>&1; then
-    # Reuse it: a litellm that is already installed and on PATH is left exactly
-    # where it is. Nothing is duplicated into the venv.
-    say "found litellm: $(command -v litellm) — reusing it"
-  elif [[ -x "$HOME/.local/bin/litellm" ]]; then
-    say "found litellm: $HOME/.local/bin/litellm — reusing it"
-  else
-    # The LiteLLM proxy is OPTIONAL now: zim-claude routes to CanTrust through its
-    # own per-session proxy, so a missing litellm must not fail the install.
-    # The background updater runs exactly this path, and an exit 1 there would
-    # log a failed upgrade on every machine without a proxy.
-    # `|| ...` is load-bearing: this script runs under `set -e`, so a bare call
-    # would abort the whole install the moment the venv step declines or fails.
-    if ! ensure_proxy_venv; then
-      warn "litellm is not installed — the optional proxy route is unavailable."
-      warn "  zim-claude itself does not need it; re-run without --no-venv to build the venv."
     fi
   fi
 }
@@ -898,21 +745,7 @@ do_uninstall() {
     done <"$STATE_FILE"
   fi
 
-  # 4. The proxy virtualenv, if we built one. The stamp is written only by
-  #    build_proxy_venv, so its presence is exactly "this installer made it" —
-  #    a venv the user provisioned themselves has no stamp and is left alone.
-  #    (The venv is deliberately NOT in the state file: that table tracks plain
-  #    files, and this is a directory.)
-  if [[ -d "$PROXY_VENV" ]]; then
-    if [[ -f "$REQ_STAMP" ]]; then
-      say "removing the proxy virtualenv: $PROXY_VENV"
-      run rm -rf -- "$PROXY_VENV"
-    else
-      say "keeping $PROXY_VENV (not created by this installer)"
-    fi
-  fi
-
-  # 5. Never touch user data. ~/tokenjuice/ holds the credential and the
+  # 4. Never touch user data. ~/tokenjuice/ holds the credential and the
   #    model-name configuration, and other harnesses on this box use the same
   #    files, so both stay put.
   say "keeping $ENV_FILE (your credential — delete it yourself if you want)"
@@ -950,9 +783,8 @@ check_prereqs
 
 say "installing files"
 install_file "$SRC_DIR/scripts/zim-claude"       "$BIN_DIR/zim-claude"       755
-install_file "$SRC_DIR/scripts/zim-claude-cantrust-proxy" \
-             "$BIN_DIR/zim-claude-cantrust-proxy" 755
-install_file "$SRC_DIR/scripts/start-litellm.sh" "$BIN_DIR/start-litellm.sh" 755
+install_file "$SRC_DIR/scripts/zim-claude-deepai-proxy" \
+             "$BIN_DIR/zim-claude-deepai-proxy" 755
 install_file "$SRC_DIR/scripts/zim-claude-update.sh" "$BIN_DIR/zim-claude-update.sh" 755
 install_config_yaml
 # A missing key is not fatal to the install: the files are in place, the user
@@ -974,27 +806,17 @@ say "model configuration: $CONFIG_FILE"
 say "credential profile:  $ENV_FILE"
 
 printf '\n'
-say "zim-claude routes to CanTrust (https://cantrustai.xyz)."
-say "  Run zim-claude and it will ask for a CanTrust API key once, then save it"
-say "  to $STATE_DIR/cantrust.key (mode 600). Create one at"
-say "  https://cantrustai.xyz/dashboard/."
-say "  A local proxy translates Anthropic Messages to CanTrust's OpenAI-compatible"
+say "zim-claude routes to DeepAI Code (https://api.deepai.org)."
+say "  Run zim-claude and it will ask for a DeepAI api_key once, then save it"
+say "  to $STATE_DIR/deepai.key (mode 600). Sign in to the DeepAI Code app once,"
+say "  or paste the key it saved at"
+say "  ~/.deepai-code/userdata/secrets/deepai-account.bin."
+say "  A local proxy translates Anthropic Messages to DeepAI's OpenAI-compatible"
 say "  API. It starts per session, listens on loopback only, and needs python3."
-say "  CanTrust has no native tool calling, so the proxy drives Claude Code's"
-say "  tools by prompt emulation; the model is asked for a fenced tool_call"
-say "  block and the proxy turns it back into a real tool_use."
+say "  DeepAI has native tool calling, so the proxy translates tools directly -"
+say "  no prompt emulation, and parallel calls and tool_choice work."
 say "  The LiteLLM proxy above is optional and unrelated: it stays installed for"
 say "  other harnesses on this machine."
-
-if (( DO_START )) && [[ -x "$BIN_DIR/start-litellm.sh" ]]; then
-  printf '\n'
-  say "starting the LiteLLM proxy on :$PROXY_PORT_CHOSEN"
-  LITELLM_PORT="$PROXY_PORT_CHOSEN" \
-  LITELLM_CONFIG="$CONFIG_FILE" \
-  LITELLM_ENV_FILE="$ENV_FILE" \
-    "$BIN_DIR/start-litellm.sh" start \
-    || warn "proxy did not start — see /tmp/litellm-proxy.log"
-fi
 
 (( PREREQ_FAILED )) && exit 1
 exit 0

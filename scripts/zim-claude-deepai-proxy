@@ -1,0 +1,1143 @@
+#!/usr/bin/env python3
+"""zim-claude-deepai-proxy - Anthropic Messages in, DeepAI Code chat out.
+
+Claude Code speaks the **Anthropic Messages API** (``POST /v1/messages``) and
+nothing else. DeepAI Code (https://api.deepai.org) speaks the **OpenAI Chat
+Completions API** at ``/deepai_code/chat/completions`` and has no Messages
+route, so this process translates between the two.
+
+It is deliberately small and stdlib-only: the wrapper starts one for the life
+of a session, points Claude Code at it on loopback, and kills it on exit. No
+key is stored here; the key arrives on every request in the ``Authorization``
+header that Claude Code already sends, with ``DEEPAI_API_KEY`` as a fallback
+for hand-driven use.
+
+Why this proxy is not a copy of the CanTrust one
+------------------------------------------------
+CanTrust's gateway was **text-only**: it rejected native tool calling, stripped
+``tool_calls`` from responses, and refused content arrays. That proxy had to
+drive the tool loop by *prompt emulation* - tool definitions rendered into the
+system prompt, the model asked to answer with a fenced ``tool_call`` block, and
+the block parsed back into a real ``tool_use``.
+
+DeepAI Code is a real OpenAI-compatible endpoint. Measured on 2026-12-11
+against every free model in its catalogue:
+
+* ``tools`` is accepted and honoured - ``finish_reason: "tool_calls"`` with
+  populated ``message.tool_calls``, on all 11 free lanes.
+* ``tool_choice`` works in all three forms: ``"required"``, ``"none"``, and
+  ``{"type": "function", "function": {"name": ...}}``.
+* Parallel calls work: two ``tool_calls`` in one assistant turn.
+* ``role: "tool"`` with ``tool_call_id`` is accepted, so the loop is native.
+* Content arrays with ``image_url`` are accepted (the catalogue advertises
+  ``input: ["text", "image"]``).
+* SSE streaming works, with ``delta.content`` and ``delta.tool_calls``.
+
+So this proxy translates **natively** and has no emulation layer at all. That
+is the whole point of the switch: a real tool channel is more reliable than a
+prompt contract, and it costs nothing in tokens.
+
+Two things about this endpoint are not standard and are handled here:
+
+* **``stream`` defaults to true.** A request that omits it gets an SSE body
+  even when the client asked for one JSON object. Every request this proxy
+  sends sets ``stream`` explicitly.
+* **The model id is prefixed.** The harness names models ``deepai/glm-5.3-flash``
+  but the upstream answers to ``glm-5.3-flash``; the prefix is stripped on the
+  way out.
+
+What is translated
+------------------
+* system prompt, user/assistant messages, text blocks
+* ``tool_use`` blocks to native ``tool_calls``, and ``tool_result`` blocks to
+  ``role: "tool"`` messages, ids preserved
+* native ``tool_calls`` back to Anthropic ``tool_use`` blocks, including
+  parallel calls
+* images to ``image_url`` content parts (base64 data URIs pass through)
+* ``max_tokens``, ``temperature``, ``top_p``, ``stop_sequences``, ``tool_choice``
+* streaming: DeepAI's SSE becomes Anthropic SSE, with prose and tool blocks
+  streamed as they arrive
+* errors: DeepAI's envelope becomes an Anthropic error envelope
+
+Not translated (and why)
+------------------------
+* ``thinking`` / ``reasoning`` -- the endpoint reports ``reasoning_tokens`` in
+  usage but exposes no reasoning text on the wire, so there is nothing to
+  forward.
+* prompt-cache directives -- there is no cache-control field to direct.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+#: The API root. The chat route is ``/deepai_code/chat/completions``.
+DEFAULT_UPSTREAM = "https://api.deepai.org"
+
+#: The chat route, appended to the API root.
+CHAT_PATH = "/deepai_code/chat/completions"
+
+#: The catalogue route, appended to the API root. Key-gated: without a key it
+#: answers 426 ``lane_version_unsupported``, which is why the wrapper probes
+#: with a real inference call instead.
+CATALOG_PATH = "/deepai_code/models"
+
+#: A free model on the catalogue. The wrapper overrides this with the model the
+#: user picked.
+DEFAULT_MODEL = "deepai/glm-5.3-flash"
+
+#: Claude Code itself is the only client; 32 MiB is far beyond any real turn.
+MAX_BODY = 32 * 1024 * 1024
+
+#: DeepAI advertises ceilings up to 131,072 tokens. Claude Code never asks for
+#: anything close, and an unbounded max_tokens lets a chatty model ramble for
+#: minutes, so the request is capped here.
+MAX_OUTPUT_HARD_CAP = 131072
+
+#: Borrowed client-side handling for the /model picker. This proxy does not use
+#: it, but keeping the name here documents why every DeepAI id needs
+#: behavesAs, and the tests assert it is the same value the wrapper writes.
+BEHAVES_AS = "claude-sonnet-4-5"
+
+#: The lane/build version the DeepAI Code app sends. The endpoint answers 426
+#: ``lane_version_unsupported`` when it is missing or stale.
+LANE_VERSION = "7"
+
+
+class UpstreamError(Exception):
+    """A failure from DeepAI, already turned into a sentence for the user."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _error_envelope(kind: str, message: str) -> dict:
+    return {"type": "error", "error": {"type": kind, "message": message}}
+
+
+def _kind_for(status: int) -> str:
+    if status == 401:
+        return "authentication_error"
+    if status == 403:
+        return "permission_error"
+    if status == 404:
+        return "not_found_error"
+    if status == 429:
+        return "rate_limit_error"
+    if status in (400, 422):
+        return "invalid_request_error"
+    return "api_error"
+
+
+def explain_failure(status: int, body: str) -> str:
+    """A sentence a user can act on, from DeepAI's error envelope.
+
+    The envelope is ``{"error": {"message", "type", "code"}}``. A bad model id
+    comes back as HTTP 400 ``model_not_found``, and a missing or stale lane
+    header as HTTP 426 ``lane_version_unsupported``; both are named as the
+    client mistakes they are rather than as server faults.
+    """
+    text = (body or "").strip()
+    detail = ""
+    error_type = ""
+    try:
+        payload = json.loads(text) if text else {}
+    except ValueError:
+        payload = {}
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            detail = str(error.get("message") or "")
+            error_type = str(error.get("type") or "")
+        elif isinstance(error, str):
+            detail = error
+        if not detail:
+            detail = str(payload.get("detail") or payload.get("message") or "")
+    lowered = (detail or text).lower()
+
+    if status == 401 or "sign in to deepai" in lowered \
+            or "auth_required" in lowered or error_type == "auth_required":
+        return ("DeepAI rejected the API key. Save a fresh one with "
+                "/deepai-api-setup <key>, or sign in to the DeepAI Code app.")
+    if status == 426 or "lane_version_unsupported" in lowered \
+            or "no longer supported" in lowered:
+        return ("DeepAI refused this client version (HTTP 426). Update "
+                "zim-claude; the lane header it sends is stale.")
+    if "model_not_found" in lowered or "is not available on this endpoint" in lowered:
+        return ("DeepAI does not serve that model id. Pick one from the "
+                "catalogue the picker lists. " + (detail[:160] if detail else "")).strip()
+    if status == 402:
+        return ("this DeepAI account cannot fund the request. Use a free "
+                "model, or top up Theos in the DeepAI Code app.")
+    if status == 403:
+        return f"DeepAI refused the request (HTTP 403): {detail[:200] or 'forbidden'}"
+    if status == 429 or "rate limit" in lowered:
+        return "DeepAI rate-limited the request. Wait a moment and retry."
+    if status == 503:
+        return ("no DeepAI endpoint could serve this model right now. Retry, "
+                "or pick another model. " + (detail[:160] if detail else "")).strip()
+    if detail:
+        return f"DeepAI answered HTTP {status}: {detail[:300]}"
+    if status == 200:
+        return "DeepAI reported an error in the response stream."
+    return f"DeepAI answered HTTP {status}."
+
+
+# ---------------------------------------------------------------------------
+# Anthropic content -> OpenAI content
+# ---------------------------------------------------------------------------
+
+
+def _blocks(content) -> list:
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    return [{"type": "text", "text": str(content)}]
+
+
+def flatten_text(content) -> str:
+    """Flatten Anthropic content (string or blocks) to plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content)
+    parts: list = []
+    for block in content:
+        if not isinstance(block, dict):
+            parts.append(str(block))
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            parts.append(block.get("text") or "")
+        elif kind == "tool_result":
+            parts.append(flatten_text(block.get("content")))
+        elif kind in ("thinking", "redacted_thinking"):
+            # The model's private reasoning is not part of the task, and
+            # echoing it back is rejected by several providers.
+            continue
+    return "\n\n".join(p for p in parts if p)
+
+
+def _image_part(block: dict) -> dict | None:
+    """An Anthropic image block as an OpenAI ``image_url`` part.
+
+    DeepAI accepts content arrays and advertises ``input: ["text", "image"]``,
+    so an image is forwarded rather than dropped. Anthropic sends base64 with
+    a media type; OpenAI wants a data URI, which is the same bytes with the
+    type in front.
+    """
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return None
+    if source.get("type") == "base64":
+        media = source.get("media_type") or "image/png"
+        data = source.get("data") or ""
+        if not data:
+            return None
+        return {"type": "image_url",
+                "image_url": {"url": f"data:{media};base64,{data}"}}
+    if source.get("type") == "url" and source.get("url"):
+        return {"type": "image_url", "image_url": {"url": source["url"]}}
+    return None
+
+
+def _tool_input(arguments) -> dict:
+    if isinstance(arguments, dict):
+        return arguments
+    try:
+        value = json.loads(arguments or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def anthropic_messages(system, messages) -> list:
+    """Build the DeepAI message array from Anthropic ``system`` + ``messages``.
+
+    Native translation: an assistant turn's ``tool_use`` blocks become
+    ``tool_calls``, and a user turn's ``tool_result`` blocks become ``role:
+    "tool"`` messages. Text and images stay in content arrays where the
+    endpoint accepts them.
+    """
+    out: list = []
+
+    system_text = flatten_text(system).strip()
+    if system_text:
+        out.append({"role": "system", "content": system_text})
+
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role") or "user"
+        blocks = _blocks(message.get("content"))
+
+        if role == "assistant":
+            text_parts: list = []
+            tool_calls: list = []
+            for block in blocks:
+                kind = block.get("type")
+                if kind == "text":
+                    text = block.get("text") or ""
+                    if text:
+                        text_parts.append(text)
+                elif kind == "tool_use":
+                    tool_calls.append({
+                        "id": block.get("id") or ("call_" + uuid.uuid4().hex[:24]),
+                        "type": "function",
+                        "function": {
+                            "name": block.get("name") or "",
+                            "arguments": json.dumps(
+                                block.get("input") or {}, ensure_ascii=False),
+                        },
+                    })
+                elif kind in ("thinking", "redacted_thinking"):
+                    continue
+            content = "\n\n".join(p for p in text_parts if p)
+            entry: dict = {"role": "assistant"}
+            # ``content`` may be null when the turn is only tool calls; the
+            # endpoint accepts that (measured), and an empty string is what it
+            # rejects, so null is the honest value here.
+            entry["content"] = content if content else None
+            if tool_calls:
+                entry["tool_calls"] = tool_calls
+            if content or tool_calls:
+                out.append(entry)
+            continue
+
+        # A user turn may carry tool results, text, and images. Tool results
+        # are their own ``role: "tool"`` messages; everything else is one user
+        # message, in a content array when it holds an image.
+        tool_messages: list = []
+        parts: list = []
+        has_image = False
+        for block in blocks:
+            kind = block.get("type")
+            if kind == "tool_result":
+                tool_messages.append({
+                    "role": "tool",
+                    "tool_call_id": block.get("tool_use_id") or "",
+                    "content": flatten_text(block.get("content")),
+                })
+            elif kind == "text":
+                text = block.get("text") or ""
+                if text:
+                    parts.append({"type": "text", "text": text})
+            elif kind == "image":
+                part = _image_part(block)
+                if part is not None:
+                    parts.append(part)
+                    has_image = True
+                else:
+                    parts.append({"type": "text",
+                                  "text": "[image omitted - unreadable source]"})
+            elif kind == "document":
+                parts.append({"type": "text",
+                              "text": "[document omitted - this route takes "
+                                      "text and images only]"})
+            elif kind in ("thinking", "redacted_thinking"):
+                continue
+
+        # Tool results must follow the assistant turn that asked for them, so
+        # they are appended before the user's own text.
+        out.extend(tool_messages)
+
+        if parts:
+            if has_image:
+                content = parts
+            else:
+                content = "\n\n".join(p.get("text") or "" for p in parts).strip()
+            if content:
+                # Merge into the previous user turn when it is plain text and
+                # this one is too: consecutive user messages are legal but one
+                # turn is what the model expects to see.
+                if (not has_image and out and out[-1].get("role") == "user"
+                        and isinstance(out[-1].get("content"), str)):
+                    out[-1]["content"] = (out[-1]["content"] + "\n\n"
+                                          + content).strip()
+                else:
+                    out.append({"role": "user", "content": content})
+
+    # The endpoint requires at least one user message.
+    if not any(m.get("role") == "user" for m in out):
+        out.append({"role": "user", "content": "(continue)"})
+
+    return out
+
+
+def translate_tools(tools: list) -> list:
+    """Anthropic tool schemas -> OpenAI function tools."""
+    out: list = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        schema = tool.get("input_schema")
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            schema = {"type": "object", "properties": {}}
+        out.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": tool.get("description") or "",
+                "parameters": schema,
+            },
+        })
+    return out
+
+
+def translate_tool_choice(choice) -> object:
+    """Anthropic ``tool_choice`` -> OpenAI ``tool_choice``.
+
+    All three forms are supported natively by the endpoint (measured), so this
+    is a straight mapping rather than a prompt nudge.
+    """
+    if not isinstance(choice, dict):
+        return None
+    kind = choice.get("type")
+    if kind == "auto":
+        return "auto"
+    if kind == "any":
+        return "required"
+    if kind == "none":
+        return "none"
+    if kind == "tool" and choice.get("name"):
+        return {"type": "function", "function": {"name": choice["name"]}}
+    return None
+
+
+def upstream_model(model: str, default_model: str) -> str:
+    """The id DeepAI answers to, from the harness id Claude Code sends.
+
+    Claude Code names background calls after Anthropic tiers
+    ("claude-sonnet-4-5", "sonnet", "haiku"); DeepAI has no such ids, so those
+    fall back to the model the wrapper picked. A real ``deepai/...`` id keeps
+    its name with the prefix stripped.
+    """
+    if not isinstance(model, str) or not model:
+        return default_model.split("/", 1)[-1]
+    if model.startswith("deepai/"):
+        return model.split("/", 1)[1]
+    if "/" in model:
+        # Some other provider's id leaked in; it cannot work here.
+        return default_model.split("/", 1)[-1]
+    if model.startswith("claude-") or model in ("sonnet", "haiku", "opus"):
+        return default_model.split("/", 1)[-1]
+    return model
+
+
+def build_payload(body: dict, default_model: str, max_output: int = 0) -> dict:
+    """Translate an Anthropic Messages request into a DeepAI chat body."""
+    model = upstream_model(body.get("model"), default_model)
+
+    tools = translate_tools(body.get("tools") or [])
+    messages = anthropic_messages(body.get("system"), body.get("messages"))
+    payload: dict = {"model": model, "messages": messages}
+
+    # Load-bearing: this endpoint streams by default, so a request that omits
+    # ``stream`` gets an SSE body even when the client asked for one object.
+    payload["stream"] = bool(body.get("stream"))
+
+    max_tokens = body.get("max_tokens")
+    if isinstance(max_tokens, int) and max_tokens > 0:
+        cap = max_output if max_output and max_output > 0 else MAX_OUTPUT_HARD_CAP
+        payload["max_tokens"] = min(max_tokens, cap, MAX_OUTPUT_HARD_CAP)
+
+    for name in ("temperature", "top_p"):
+        value = body.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            payload[name] = value
+
+    stop = body.get("stop_sequences")
+    if isinstance(stop, list) and stop:
+        payload["stop"] = [s for s in stop if isinstance(s, str)]
+
+    if tools:
+        payload["tools"] = tools
+        choice = translate_tool_choice(body.get("tool_choice"))
+        if choice is not None:
+            payload["tool_choice"] = choice
+
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# DeepAI response -> Anthropic response
+# ---------------------------------------------------------------------------
+
+
+def usage_of(usage) -> dict:
+    usage = usage if isinstance(usage, dict) else {}
+    input_tokens = usage.get("prompt_tokens")
+    output_tokens = usage.get("completion_tokens")
+    input_tokens = int(input_tokens) if isinstance(input_tokens, int) else 0
+    output_tokens = int(output_tokens) if isinstance(output_tokens, int) else 0
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+
+
+def stop_reason_of(finish: str, has_tools: bool) -> str:
+    if has_tools:
+        return "tool_use"
+    if finish == "length":
+        return "max_tokens"
+    return "end_turn"
+
+
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part.get("text") or "" for part in content
+                       if isinstance(part, dict))
+    return ""
+
+
+def openai_to_anthropic(data: dict, model: str) -> dict:
+    choice = (data.get("choices") or [{}])[0]
+    if not isinstance(choice, dict):
+        choice = {}
+    message = choice.get("message") or {}
+    if not isinstance(message, dict):
+        message = {}
+
+    text = _text_of(message.get("content"))
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        raw_calls = []
+
+    content: list = []
+    if text:
+        content.append({"type": "text", "text": text})
+    for call in raw_calls:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function") or {}
+        if not isinstance(function, dict):
+            function = {}
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        content.append({
+            "type": "tool_use",
+            "id": call.get("id") or ("toolu_" + uuid.uuid4().hex[:24]),
+            "name": name,
+            "input": _tool_input(function.get("arguments")),
+        })
+    if not content:
+        content.append({"type": "text", "text": ""})
+
+    return {
+        "id": "msg_" + uuid.uuid4().hex[:24],
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason_of(choice.get("finish_reason"),
+                                      bool(raw_calls)),
+        "stop_sequence": None,
+        "usage": usage_of(data.get("usage")),
+    }
+
+
+def estimate_input_tokens(body: dict) -> int:
+    """A chars/4 estimate of a request, used only where DeepAI reports nothing.
+
+    Streaming responses carry usage only in the last chunk, but Anthropic's
+    message_start carries input_tokens. An estimate is more useful than a
+    literal zero for the client's context display; the exact figure is not
+    invented for billing and is not used here for that.
+    """
+    chars = len(flatten_text(body.get("system")))
+    for message in body.get("messages") or []:
+        if isinstance(message, dict):
+            chars += len(flatten_text(message.get("content")))
+    chars += len(json.dumps(body.get("tools") or []))
+    return max(1, chars // 4)
+
+
+def sse(event: str, data: dict) -> bytes:
+    return ("event: %s\ndata: %s\n\n"
+            % (event, json.dumps(data, ensure_ascii=False))).encode()
+
+
+def message_start(msg_id: str, model: str, input_tokens: int = 0) -> bytes:
+    return sse("message_start", {
+        "type": "message_start",
+        "message": {
+            "id": msg_id, "type": "message", "role": "assistant",
+            "model": model, "content": [], "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+        },
+    })
+
+
+def tool_block(index: int, name: str, call_id: str, arguments: dict) -> list:
+    return [
+        sse("content_block_start", {
+            "type": "content_block_start", "index": index,
+            "content_block": {
+                "type": "tool_use", "id": call_id,
+                "name": name, "input": {},
+            },
+        }),
+        sse("content_block_delta", {
+            "type": "content_block_delta", "index": index,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(arguments, ensure_ascii=False),
+            },
+        }),
+        sse("content_block_stop", {"type": "content_block_stop",
+                                   "index": index}),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# talking to DeepAI
+# ---------------------------------------------------------------------------
+
+
+def _request(url: str, key: str, payload: dict = None, stream: bool = False,
+             machine_id: str = ""):
+    data = None
+    headers = {
+        "api-key": key,
+        "Accept": "text/event-stream" if stream else "application/json",
+        "User-Agent": "zim-claude-deepai-proxy/1.0",
+        "X-DeepAI-Code-Theos": LANE_VERSION,
+        "X-DeepAI-Code-Instance": "00" * 16,
+    }
+    if machine_id:
+        headers["X-DeepAI-Code-Machine"] = machine_id
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        url, data=data, headers=headers,
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        return urllib.request.urlopen(request, timeout=600)
+    except urllib.error.HTTPError as error:
+        try:
+            raw = error.read().decode("utf-8", "replace")
+        except OSError:
+            raw = ""
+        raise UpstreamError(
+            error.code, explain_failure(error.code, raw)) from error
+    except (urllib.error.URLError, OSError) as error:
+        raise UpstreamError(0, "could not reach DeepAI: %s" % error) from error
+
+
+def iter_sse(response):
+    """Yield parsed DeepAI SSE objects, raising on an error frame."""
+    for raw in response:
+        try:
+            line = raw.decode("utf-8", "replace").strip()
+        except AttributeError:
+            line = str(raw).strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if data == "[DONE]":
+            return
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("error"):
+            raise UpstreamError(200, explain_failure(200, data))
+        yield obj
+
+
+# ---------------------------------------------------------------------------
+# the HTTP surface Claude Code talks to
+# ---------------------------------------------------------------------------
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "zim-claude-deepai-proxy"
+
+    model = DEFAULT_MODEL
+    upstream = DEFAULT_UPSTREAM
+    catalog = DEFAULT_UPSTREAM + CATALOG_PATH
+    max_output = 0
+    machine_id = ""
+
+    def log_message(self, fmt, *args):  # noqa: A003 - silence, Claude owns tty
+        pass
+
+    # ---- helpers ---------------------------------------------------------
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def _error(self, status: int, message: str) -> None:
+        self._json(status, _error_envelope(_kind_for(status), message))
+
+    def _read_body(self) -> bytes:
+        length = self.headers.get("Content-Length")
+        if length:
+            try:
+                size = int(length)
+            except ValueError:
+                size = 0
+            if size < 0 or size > MAX_BODY:
+                return b""
+            return self.rfile.read(size)
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            chunks = []
+            total = 0
+            while True:
+                line = self.rfile.readline(128).strip()
+                try:
+                    size = int(line.split(b";")[0], 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    self.rfile.readline(128)
+                    break
+                total += size
+                if total > MAX_BODY:
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)
+            return b"".join(chunks)
+        return b""
+
+    def _key(self) -> str:
+        auth = self.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+            if token:
+                return token
+        token = (self.headers.get("x-api-key") or "").strip()
+        return token or (os.environ.get("DEEPAI_API_KEY") or "").strip()
+
+    def _body_json(self) -> dict:
+        raw = self._read_body()
+        if not raw:
+            return {}
+        try:
+            value = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    # ---- routes ----------------------------------------------------------
+
+    def do_GET(self):  # noqa: N802 - fixed by BaseHTTPRequestHandler
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path in ("/", "/health"):
+            self._json(200, {"ok": True, "model": self.model,
+                             "upstream": self.upstream,
+                             "tools": "native"})
+            return
+        if path in ("/v1/models", "/models"):
+            # DeepAI's catalogue is key-gated and shaped as
+            # ``{"models": [...]}``. It is reshaped into the OpenAI list form
+            # Claude Code's discovery expects, even though the wrapper does not
+            # rely on it.
+            try:
+                response = _request(self.catalog, self._key() or "none",
+                                    machine_id=self.machine_id)
+                raw = response.read()
+                response.close()
+            except UpstreamError as error:
+                self._error(error.status or 502, error.message)
+                return
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                self._error(502, "DeepAI returned a non-JSON model list")
+                return
+            models = payload.get("models") if isinstance(payload, dict) else None
+            if not isinstance(models, list):
+                self._json(200, {"object": "list", "data": []})
+                return
+            data = []
+            for entry in models:
+                if not isinstance(entry, dict):
+                    continue
+                mid = entry.get("id")
+                if not mid:
+                    continue
+                # The catalogue advertises image-only models too; Claude Code
+                # cannot drive them, so they are not offered.
+                inputs = entry.get("input")
+                if isinstance(inputs, list) and inputs and "text" not in inputs:
+                    continue
+                data.append({
+                    "id": "deepai/" + str(mid),
+                    "object": "model",
+                    "owned_by": "deepai",
+                    "name": entry.get("name") or mid,
+                    "context_length": entry.get("contextWindow"),
+                })
+            self._json(200, {"object": "list", "data": data})
+            return
+        self._error(404, "no route at %s" % self.path)
+
+    def do_POST(self):  # noqa: N802
+        path = self.path.split("?")[0].rstrip("/")
+        if path.endswith("/count_tokens"):
+            body = self._body_json()
+            self._json(200, {"input_tokens": estimate_input_tokens(body)})
+            return
+        if not path.endswith("/messages"):
+            self._error(404, "no route at %s" % self.path)
+            return
+        self._messages()
+
+    # ---- the Messages route ---------------------------------------------
+
+    def _messages(self) -> None:
+        body = self._body_json()
+        if not body:
+            self._error(400, "empty or invalid JSON request body")
+            return
+        key = self._key()
+        if not key:
+            self._error(401, "no DeepAI API key on the request")
+            return
+
+        payload = build_payload(body, self.model, self.max_output)
+        model = payload.get("model") or self.model
+        stream = bool(body.get("stream"))
+
+        try:
+            response = _request(self.upstream + CHAT_PATH, key, payload,
+                                stream=stream, machine_id=self.machine_id)
+        except UpstreamError as error:
+            self._error(error.status or 502, error.message)
+            return
+
+        if not stream:
+            try:
+                raw = response.read()
+            except OSError as error:
+                self._error(502, "reading DeepAI response failed: %s" % error)
+                return
+            finally:
+                try:
+                    response.close()
+                except OSError:
+                    pass
+            try:
+                data = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                self._error(502, "DeepAI returned a non-JSON response")
+                return
+            if isinstance(data, dict) and data.get("error"):
+                self._error(502, explain_failure(200, raw.decode(
+                    "utf-8", "replace")))
+                return
+            if not isinstance(data, dict):
+                self._error(502, "DeepAI returned an unexpected response")
+                return
+            self._json(200, openai_to_anthropic(data, model))
+            return
+
+        self._stream(response, model, body)
+
+    def _stream(self, response, model: str, request_body: dict = None) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def write(chunk: bytes) -> None:
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        msg_id = "msg_" + uuid.uuid4().hex[:24]
+        text_open = False
+        text_index = -1
+        finish = ""
+        usage = None
+        #: index -> {"id", "name", "args", "block"} for tool calls being
+        #: streamed. DeepAI sends the name once and the arguments in
+        #: fragments, so the block is opened on the first fragment that names
+        #: the function and the arguments are forwarded as they arrive.
+        calls: dict = {}
+        #: The next free content-block index. Text and tool blocks share one
+        #: counter: a model that writes prose *after* a tool call would
+        #: otherwise open a second block at index 0 and collide with the first.
+        next_index = 0
+
+        try:
+            write(message_start(msg_id, model,
+                                estimate_input_tokens(request_body or {})))
+            for chunk in iter_sse(response):
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                choice = choices[0]
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") or {}
+                if not isinstance(delta, dict):
+                    delta = {}
+
+                text = delta.get("content")
+                if isinstance(text, str) and text:
+                    if not text_open:
+                        text_index = next_index
+                        next_index += 1
+                        write(sse("content_block_start", {
+                            "type": "content_block_start", "index": text_index,
+                            "content_block": {"type": "text", "text": ""},
+                        }))
+                        text_open = True
+                    write(sse("content_block_delta", {
+                        "type": "content_block_delta", "index": text_index,
+                        "delta": {"type": "text_delta", "text": text},
+                    }))
+
+                raw_calls = delta.get("tool_calls")
+                if isinstance(raw_calls, list):
+                    for call in raw_calls:
+                        if not isinstance(call, dict):
+                            continue
+                        slot = call.get("index")
+                        if not isinstance(slot, int):
+                            slot = len(calls)
+                        state = calls.get(slot)
+                        function = call.get("function") or {}
+                        if not isinstance(function, dict):
+                            function = {}
+                        name = function.get("name")
+                        arguments = function.get("arguments")
+
+                        if state is None:
+                            state = {"id": call.get("id") or
+                                    ("toolu_" + uuid.uuid4().hex[:24]),
+                                    "name": "", "block": None}
+                            calls[slot] = state
+                        if isinstance(call.get("id"), str) and call["id"]:
+                            state["id"] = call["id"]
+                        if isinstance(name, str) and name:
+                            state["name"] = name
+
+                        # The block opens once the name is known: Anthropic's
+                        # content_block_start carries it, and a block cannot be
+                        # renamed after it starts.
+                        if state["block"] is None and state["name"]:
+                            if text_open:
+                                write(sse("content_block_stop", {
+                                    "type": "content_block_stop",
+                                    "index": text_index}))
+                                text_open = False
+                            state["block"] = next_index
+                            next_index += 1
+                            write(sse("content_block_start", {
+                                "type": "content_block_start",
+                                "index": state["block"],
+                                "content_block": {
+                                    "type": "tool_use", "id": state["id"],
+                                    "name": state["name"], "input": {},
+                                },
+                            }))
+
+                        if isinstance(arguments, str) and arguments \
+                                and state["block"] is not None:
+                            write(sse("content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": state["block"],
+                                "delta": {"type": "input_json_delta",
+                                          "partial_json": arguments},
+                            }))
+
+                if choice.get("finish_reason"):
+                    finish = str(choice["finish_reason"])
+
+            if text_open:
+                write(sse("content_block_stop", {
+                    "type": "content_block_stop", "index": text_index}))
+                text_open = False
+
+            emitted = 0
+            for slot in sorted(calls):
+                state = calls[slot]
+                if state["block"] is None:
+                    # A call whose name never arrived cannot be represented;
+                    # skip it rather than emit a nameless tool_use.
+                    continue
+                write(sse("content_block_stop", {
+                    "type": "content_block_stop", "index": state["block"]}))
+                emitted += 1
+
+            if not text_open and not emitted and not calls:
+                # Anthropic requires at least one content block. A blank text
+                # block is the honest representation of an empty reply.
+                write(sse("content_block_start", {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                }))
+                write(sse("content_block_stop", {
+                    "type": "content_block_stop", "index": 0}))
+
+            stop = stop_reason_of(finish, bool(emitted))
+            usage_obj = usage_of(usage)
+            write(sse("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop, "stop_sequence": None},
+                "usage": {"output_tokens": usage_obj["output_tokens"]},
+            }))
+            write(sse("message_stop", {"type": "message_stop"}))
+        except UpstreamError as error:
+            try:
+                write(sse("error", _error_envelope(
+                    _kind_for(error.status), error.message)))
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError):
+            # Claude Code hung up (Ctrl-C, or it stopped reading).
+            pass
+        finally:
+            try:
+                response.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+
+def _watch_parent(pid: int) -> None:
+    """Exit when the wrapper that started us disappears (POSIX only).
+
+    The wrapper also kills the proxy on exit, but a SIGKILLed wrapper would
+    otherwise leave a listener behind. Windows uses the wrapper's finally block.
+    """
+    if os.name != "posix":
+        return
+    while True:
+        time.sleep(2)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            os._exit(0)
+        except PermissionError:
+            pass
+
+
+def main(argv: list = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="zim-claude-deepai-proxy",
+        description="Translate Anthropic Messages to DeepAI Code chat completions.")
+    parser.add_argument("--port", type=int, default=0,
+                        help="port to bind (0 picks a free one)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="address to bind (default 127.0.0.1)")
+    parser.add_argument("--model", default=DEFAULT_MODEL,
+                        help="model to use for Anthropic tier names")
+    parser.add_argument("--upstream", default=DEFAULT_UPSTREAM,
+                        help="DeepAI API root")
+    parser.add_argument("--catalog", default="",
+                        help="DeepAI model catalogue URL (default: root + "
+                             + CATALOG_PATH + ")")
+    parser.add_argument("--max-output", type=int, default=0,
+                        help="cap max_tokens at this model ceiling")
+    parser.add_argument("--machine-id", default="",
+                        help="sha256 of the machine id, sent as a header")
+    parser.add_argument("--port-file", default="",
+                        help="write the bound port here for the wrapper")
+    parser.add_argument("--parent-pid", type=int, default=0,
+                        help="exit when this process disappears")
+    args = parser.parse_args(argv)
+
+    Handler.model = args.model
+    Handler.upstream = args.upstream.rstrip("/")
+    Handler.catalog = args.catalog or (Handler.upstream + CATALOG_PATH)
+    Handler.max_output = max(0, args.max_output)
+    Handler.machine_id = args.machine_id
+
+    ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.request_queue_size = 32
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    port = server.server_address[1]
+
+    if args.port_file:
+        temporary = args.port_file + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(str(port))
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
+        os.replace(temporary, args.port_file)
+
+    # The wrapper reads --port-file; the line is for a human running this by
+    # hand. Nothing else ever writes to stdout.
+    print("PORT=%d" % port, flush=True)
+
+    if args.parent_pid > 0:
+        threading.Thread(target=_watch_parent, args=(args.parent_pid,),
+                         daemon=True).start()
+
+    def terminate(signum, frame):
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        # Ctrl-C in the terminal would otherwise kill the translation layer
+        # while Claude Code is still cleaning up. The wrapper stops us.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

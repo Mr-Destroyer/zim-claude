@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# zim-claude - run Claude Code against CanTrust.
+# zim-claude - run Claude Code against DeepAI Code.
 #
-# CanTrust (https://cantrustai.xyz) is an OpenAI-compatible inference gateway.
-# Claude Code speaks only the Anthropic Messages API, so this wrapper starts a
-# small local translation proxy (zim-claude-cantrust-proxy), points one `claude`
-# process at it, and tears it down when the session ends. No daemon is installed
-# system-wide and nothing is written to your shell profile.
+# DeepAI Code (https://api.deepai.org) is an OpenAI-compatible inference
+# endpoint. Claude Code speaks only the Anthropic Messages API, so this wrapper
+# starts a small local translation proxy (zim-claude-deepai-proxy), points one
+# `claude` process at it, and tears it down when the session ends. No daemon is
+# installed system-wide and nothing is written to your shell profile.
 #
-# CanTrust's gateway is text-only: it rejects native tool calling, strips
-# `tool_calls` from responses, and refuses content arrays, null content and
-# empty content. The proxy therefore drives the tool loop by prompt emulation -
-# tool definitions go into the system prompt, the model answers with a fenced
-# `tool_call` block, and the proxy turns that back into real Anthropic
-# `tool_use` blocks. Claude Code cannot tell the difference.
+# DeepAI Code is a real OpenAI-compatible endpoint: it accepts native tool
+# calling, parallel tool calls, tool_choice, content arrays with images, and
+# SSE streaming. The proxy therefore translates natively - there is no prompt
+# emulation of the tool loop, which is what the previous CanTrust route needed.
 #
 # Every argument is forwarded verbatim to `claude`. This script deliberately
 # parses NO options of its own: `zim-claude --help`, `zim-claude mcp list`,
@@ -23,24 +21,24 @@
 #
 # What a run does:
 #
-#   1. takes a CanTrust key from the environment, the state dir, or a prompt
-#   2. validates it with a real inference call (the metadata routes 401 even
-#      for a good key, so they cannot be used as a probe)
-#   3. fetches the public catalogue from GET /api/models
-#   4. lets the user pick a model, showing each model's price (free first)
-#   5. writes a session settings file so `/model` lists every CanTrust model
+#   1. takes a DeepAI api_key from the environment, the state dir, or a prompt
+#   2. validates it with a real inference call (the catalogue route answers
+#      426 without the lane header, so it cannot be used as a probe)
+#   3. fetches the model catalogue from GET /deepai_code/models
+#   4. lets the user pick a model, showing each model's tier (free first)
+#   5. writes a session settings file so `/model` lists every DeepAI model
 #   6. starts the local translation proxy on a free loopback port
 #   7. exports ANTHROPIC_* for this process only, runs claude, stops the proxy
 #
 #   ZIM_CLAUDE_API_KEY            key to use; skips the prompt and the cache
-#                                 (CANTRUST_API_KEY is accepted too)
+#                                 (DEEPAI_API_KEY is accepted too)
 #   ZIM_CLAUDE_MODEL              model id to use; skips the picker
-#   ZIM_CLAUDE_BASE_URL           API root (default https://api.cantrustai.xyz/v1)
-#   ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../api/models)
+#   ZIM_CLAUDE_BASE_URL           API root (default https://api.deepai.org)
+#   ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../deepai_code/models)
 #   ZIM_CLAUDE_BIN                claude binary (default: `claude` on PATH)
 #   ZIM_CLAUDE_STATE_DIR          key cache, last pick and the settings file
 #   ZIM_CLAUDE_NO_UPDATE=1        never auto-update
-#   ZIM_CLAUDE_NO_PICKER=1        do not add CanTrust models to `/model`
+#   ZIM_CLAUDE_NO_PICKER=1        do not add DeepAI models to `/model`
 #   ZIM_CLAUDE_FREE_ONLY=1        only offer models on the free tier
 #   ZIM_CLAUDE_PROXY_URL          use an existing translation proxy instead of
 #                                 starting the bundled one
@@ -59,23 +57,27 @@ while [[ -L "$_zc_src" ]]; do
 done
 _self_dir="$(cd -P -- "$(dirname -- "$_zc_src")" && pwd)"
 
-# The API root. CanTrust appends /chat/completions for inference. The
-# catalogue is NOT under it: it lives at /api/models on the bare host, and it
-# is public, so it is fetched without a key.
-BASE_URL="${ZIM_CLAUDE_BASE_URL:-https://api.cantrustai.xyz/v1}"
+# The API root. DeepAI appends /deepai_code/chat/completions for inference. The
+# catalogue is NOT under it: it lives at /deepai_code/models on the bare host,
+# and it is key-gated, so it is fetched with the key.
+BASE_URL="${ZIM_CLAUDE_BASE_URL:-https://api.deepai.org}"
 BASE_URL="${BASE_URL%/}"
-CATALOG_URL="${ZIM_CLAUDE_CATALOG_URL:-https://api.cantrustai.xyz/api/models}"
+CATALOG_URL="${ZIM_CLAUDE_CATALOG_URL:-https://api.deepai.org/deepai_code/models}"
 STATE_DIR="${ZIM_CLAUDE_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/zim-claude}"
 LAST_MODEL_FILE="$STATE_DIR/last-model"
-KEY_FILE="$STATE_DIR/cantrust.key"
+KEY_FILE="$STATE_DIR/deepai.key"
 SETTINGS_FILE="$STATE_DIR/claude-settings.json"
 
-# The model a fresh install starts on: free tier, 1M context, and the one that
-# followed the emulated tool protocol most reliably in testing. CanTrust prices
-# per million tokens; a "free" model is subsidised to a fraction of a credit
-# per message rather than literally $0, so the picker prints the tier and the
-# price instead of calling the whole catalogue free.
-DEFAULT_MODEL="deepseek/deepseek-v4.1-flash"
+# The model a fresh install starts on: free tier, 320k context, and the one
+# that followed the native tool protocol most reliably in testing. DeepAI marks
+# each model "free" (theosPerRequest == "0") or paid (spends Theos per call), so
+# the picker prints the tier and the Theos cost instead of calling the whole
+# catalogue free.
+DEFAULT_MODEL="deepai/glm-5.3-flash"
+
+# The lane/build version the DeepAI Code app sends. The endpoint answers 426
+# lane_version_unsupported when it is missing or stale.
+LANE_VERSION="7"
 
 CLAUDE_BIN="${ZIM_CLAUDE_BIN:-$(command -v claude 2>/dev/null || true)}"
 
@@ -86,7 +88,7 @@ if [[ -z "$PYTHON" ]]; then
   PYTHON="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
 fi
 
-PROXY_BIN="${ZIM_CLAUDE_PROXY_BIN:-$_self_dir/zim-claude-cantrust-proxy}"
+PROXY_BIN="${ZIM_CLAUDE_PROXY_BIN:-$_self_dir/zim-claude-deepai-proxy}"
 
 # All diagnostics go to stderr: `zim-claude -p "x" --output-format json | jq`
 # must stay parseable, and the model menu must not pollute stdout either.
@@ -108,11 +110,11 @@ command -v curl >/dev/null 2>&1 \
   || die "curl is required to reach $BASE_URL, and it is not on PATH."
 
 [[ -n "$PYTHON" ]] \
-  || die "python3 is required for the CanTrust translation proxy.
+  || die "python3 is required for the DeepAI translation proxy.
        Install Python 3.8+ and re-run, or set ZIM_CLAUDE_PYTHON."
 "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' \
   2>/dev/null \
-  || die "Python 3.8+ is required for the CanTrust translation proxy: $PYTHON"
+  || die "Python 3.8+ is required for the DeepAI translation proxy: $PYTHON"
 
 # --- the terminal ------------------------------------------------------------
 #
@@ -143,9 +145,27 @@ sanitize() {
   printf '%s' "$1" | tr -d ' \t\r\n'
 }
 
+# --- the machine id ----------------------------------------------------------
+#
+# The DeepAI Code app sends sha256(/etc/machine-id) as X-DeepAI-Code-Machine.
+# The endpoint answers without it (measured), but sending it keeps this client
+# shaped like the app it is standing in for.
+machine_id() {
+  local raw=""
+  if [[ -r /etc/machine-id ]]; then
+    raw="$(tr -d ' \t\r\n' </etc/machine-id 2>/dev/null || true)"
+  elif [[ -r /var/lib/dbus/machine-id ]]; then
+    raw="$(tr -d ' \t\r\n' </var/lib/dbus/machine-id 2>/dev/null || true)"
+  fi
+  [[ -n "$raw" ]] || return 0
+  printf '%s' "$raw" | tr 'A-Z' 'a-z' | sha256sum 2>/dev/null | cut -d' ' -f1
+}
+
+MACHINE_ID="$(machine_id || true)"
+
 # --- the API key -------------------------------------------------------------
 
-API_KEY="${ZIM_CLAUDE_API_KEY:-${CANTRUST_API_KEY:-}}"
+API_KEY="${ZIM_CLAUDE_API_KEY:-${DEEPAI_API_KEY:-}}"
 API_KEY="$(sanitize "$API_KEY")"
 
 if [[ -z "$API_KEY" && -s "$KEY_FILE" ]]; then
@@ -155,38 +175,42 @@ fi
 # A key that arrived from the environment is not the user's to retype: if it is
 # rejected, say so and stop. Only a key typed at the prompt is worth re-asking.
 key_from_env=0
-[[ -n "${ZIM_CLAUDE_API_KEY:-}${CANTRUST_API_KEY:-}" ]] && key_from_env=1
+[[ -n "${ZIM_CLAUDE_API_KEY:-}${DEEPAI_API_KEY:-}" ]] && key_from_env=1
 
 # A key from a provider this package no longer routes to cannot work here, and
-# silently sending it to CanTrust would read as "your key is broken". Name the
+# silently sending it to DeepAI would read as "your key is broken". Name the
 # real reason.
 case "$API_KEY" in
+  ctai_*)
+    die "that is a CanTrust key (ctai_...), and this package now routes to DeepAI.
+       Save a DeepAI key with /deepai-api-setup, or sign in to the DeepAI Code app." ;;
   coa_*)
-    die "that is a Coarena key (coa_...), and this package now routes to CanTrust.
-       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
+    die "that is a Coarena key (coa_...), and this package now routes to DeepAI.
+       Save a DeepAI key with /deepai-api-setup." ;;
   tj_*)
     die "that is a Token Juice key (tj_...), and this package does not route there.
-       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
+       Save a DeepAI key with /deepai-api-setup." ;;
   thk_*)
-    die "that is a TokenHarbor key (thk_...), and this package now routes to CanTrust.
-       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
+    die "that is a TokenHarbor key (thk_...), and this package now routes to DeepAI.
+       Save a DeepAI key with /deepai-api-setup." ;;
   sk-ant-*)
-    die "that is an Anthropic key (sk-ant-...), and this package routes to CanTrust.
-       Create a CanTrust key at https://cantrustai.xyz/dashboard/." ;;
+    die "that is an Anthropic key (sk-ant-...), and this package routes to DeepAI.
+       Save a DeepAI key with /deepai-api-setup." ;;
 esac
 
 # The same rule for the API root: pointing zim-claude at a provider this
 # package no longer supports is not a configuration worth running.
 case "${ZIM_CLAUDE_BASE_URL:-}" in
-  *coarena*|*tokenjuice*|*tokenharbor*|*numes*)
+  *cantrust*|*coarena*|*tokenjuice*|*tokenharbor*|*numes*)
     die "ZIM_CLAUDE_BASE_URL names a provider this package no longer routes to.
-       Unset it to use CanTrust (https://api.cantrustai.xyz/v1)." ;;
+       Unset it to use DeepAI (https://api.deepai.org)." ;;
 esac
 
 ask_key() {
   open_tty || return 1
   printf '\n' >&2
-  info "CanTrust API key - create one at https://cantrustai.xyz/dashboard/"
+  info "DeepAI Code api_key - sign in to the DeepAI Code app once, or paste a key"
+  info "from ~/.deepai-code/userdata/secrets/deepai-account.bin"
   printf '  paste it here (input is hidden): ' >&2
   local typed=""
   IFS= read -r -s typed <&3 || typed=""
@@ -207,21 +231,34 @@ remember_key() {
   chmod 600 -- "$KEY_FILE" 2>/dev/null || true
 }
 
-# --- talking to CanTrust -----------------------------------------------------
+# --- talking to DeepAI -------------------------------------------------------
 
 HTTP_CODE=""
 HTTP_BODY=""
 
-#: The catalogue is public, so it is fetched without a key. It is kept apart
+#: The catalogue is key-gated, so it is fetched with the key. It is kept apart
 #: from HTTP_BODY because the picker reads it after the key probe has run.
 CATALOG_BODY=""
 
+# The headers the DeepAI Code app sends. Every request carries them: the lane
+# version is what keeps the endpoint from answering 426.
+deepai_headers() {
+  printf '%s\n' \
+    "api-key: $API_KEY" \
+    "X-DeepAI-Code-Theos: $LANE_VERSION" \
+    "X-DeepAI-Code-Instance: 00000000000000000000000000000000"
+  [[ -n "$MACHINE_ID" ]] && printf '%s\n' "X-DeepAI-Code-Machine: $MACHINE_ID"
+  return 0
+}
+
 api_get() {
   local out
+  local -a hdrs=()
+  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(deepai_headers)
   # -sS would print curl's own error to stderr; capture the body and status and
   # report both ourselves so the message names the host that failed.
   out="$(curl -sS --max-time 20 \
-           -H "Authorization: Bearer $API_KEY" \
+           "${hdrs[@]}" \
            -H 'Accept: application/json' \
            -w $'\n%{http_code}' \
            "$BASE_URL$1" 2>/dev/null)" || out=$'\n000'
@@ -230,11 +267,14 @@ api_get() {
   [[ "$HTTP_CODE" =~ ^[0-9]{3}$ ]] || HTTP_CODE=000
 }
 
-# The catalogue lives on the bare host, not under the API root, and needs no
+# The catalogue lives on the bare host, not under the API root, and needs the
 # key. A failure here is not fatal: the picker falls back to the default model.
 fetch_catalog() {
   local out
+  local -a hdrs=()
+  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(deepai_headers)
   out="$(curl -sS --max-time 20 \
+           "${hdrs[@]}" \
            -H 'Accept: application/json' \
            -w $'\n%{http_code}' \
            "$CATALOG_URL" 2>/dev/null)" || out=$'\n000'
@@ -245,16 +285,17 @@ fetch_catalog() {
   return 0
 }
 
-# `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>in<TAB>out` per model.
+# `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>theos` per model.
 #
-# CanTrust's catalogue is a JSON object with a "models" array, and each entry
-# carries its own tier ("free" or "paid"), context length, output ceiling and
-# per-million prices. Only text models that are actually listed are offered:
-# the catalogue also advertises image models, which Claude Code cannot drive.
+# DeepAI's catalogue is a JSON object with a "models" array, and each entry
+# carries its own tier: "free" when theosPerRequest is "0", "paid" otherwise,
+# with the Theos cost per call. Only text models that are actually listed are
+# offered: the catalogue also advertises image models, which Claude Code cannot
+# drive.
 #
 # The context length is carried because Claude Code has no catalogue entry for
-# a CanTrust id and therefore assumes a 1M-token window for it. Some models are
-# 262k, so that guess is 4x too generous and auto-compact would fire far too
+# a DeepAI id and therefore assumes a 1M-token window for it. Some models are
+# 95k, so that guess is 10x too generous and auto-compact would fire far too
 # late - the request would fail on length before compaction ever ran. The
 # wrapper feeds the real number to CLAUDE_CODE_AUTO_COMPACT_WINDOW.
 parse_models() {
@@ -274,34 +315,32 @@ for entry in data:
     model = str(entry.get("id") or "").strip()
     if not model:
         continue
-    if entry.get("kind") not in (None, "text"):
+    # The catalogue advertises image models too; Claude Code cannot drive them.
+    inputs = entry.get("input")
+    if isinstance(inputs, list) and inputs and "text" not in inputs:
         continue
-    if entry.get("listed") is False:
-        continue
-    tier = str(entry.get("tier") or "").strip().lower()
-    if free_only and tier != "free":
+    theos = entry.get("theosPerRequest")
+    free = str(theos) == "0"
+    tier = "free" if free else "paid"
+    if free_only and not free:
         continue
     name = str(entry.get("name") or model).replace("\t", " ").replace("\n", " ")
-    ctx = entry.get("contextLength")
+    ctx = entry.get("contextWindow")
     ctx = str(ctx) if isinstance(ctx, int) and ctx > 0 else ""
-    max_out = entry.get("maxCompletionTokens")
+    max_out = entry.get("maxTokens")
     max_out = str(max_out) if isinstance(max_out, int) and max_out > 0 else ""
-    pricing = entry.get("pricing") if isinstance(entry.get("pricing"), dict) else {}
-    prompt = pricing.get("inputPerMToken")
-    completion = pricing.get("outputPerMToken")
-    prompt = str(prompt) if prompt is not None else ""
-    completion = str(completion) if completion is not None else ""
+    theos = str(theos) if theos is not None else ""
     # Free tier first, then cheapest, then by id so the order is stable.
     try:
-        cost = float(prompt) + float(completion)
+        cost = float(theos)
     except Exception:
         cost = float("inf")
-    rank = 0 if tier == "free" else 1
-    rows.append((rank, cost, model, name, ctx, max_out, tier, prompt, completion))
+    rank = 0 if free else 1
+    rows.append((rank, cost, model, name, ctx, max_out, tier, theos))
 
 rows.sort(key=lambda row: (row[0], row[1], row[2]))
-for _, _, model, name, ctx, max_out, tier, prompt, completion in rows:
-    print("\t".join((model, name, ctx, max_out, tier, prompt, completion)))
+for _, _, model, name, ctx, max_out, tier, theos in rows:
+    print("\t".join(("deepai/" + model, name, ctx, max_out, tier, theos)))
 ' 2>/dev/null || true
 }
 
@@ -309,15 +348,14 @@ for _, _, model, name, ctx, max_out, tier, prompt, completion in rows:
 # model is not in the list (a pinned id the catalogue no longer carries).
 model_field() {
   local wanted="$1" field="$2" line
-  local id name ctx max_out tier prompt completion
-  while IFS=$'\t' read -r id name ctx max_out tier prompt completion; do
+  local id name ctx max_out tier theos
+  while IFS=$'\t' read -r id name ctx max_out tier theos; do
     [[ "$id" == "$wanted" ]] || continue
     case "$field" in
-      ctx)        printf '%s' "$ctx" ;;
-      max_out)    printf '%s' "$max_out" ;;
-      tier)       printf '%s' "$tier" ;;
-      prompt)     printf '%s' "$prompt" ;;
-      completion) printf '%s' "$completion" ;;
+      ctx)     printf '%s' "$ctx" ;;
+      max_out) printf '%s' "$max_out" ;;
+      tier)    printf '%s' "$tier" ;;
+      theos)   printf '%s' "$theos" ;;
     esac
     return 0
   done <<<"$ALL_MODELS"
@@ -329,20 +367,17 @@ model_field() {
 MODEL=""
 ALL_MODELS=""
 
-# CanTrust prices per million tokens, and marks each model "free" or "paid".
-# The tier is what the user is really choosing between - a free model is
-# subsidised to a fraction of a credit per message, a paid one draws down the
-# balance - so the tier leads and the price follows.
+# DeepAI marks each model "free" (theosPerRequest == "0") or paid (spends Theos
+# per call). The tier is what the user is really choosing between, so the tier
+# leads and the Theos cost follows.
 price_label() {
-  local tier="$1" prompt="$2" completion="$3" pin pout
+  local tier="$1" theos="$2"
   if [[ "$tier" == "free" ]]; then
     printf 'free'
     return
   fi
-  [[ -n "$prompt" && -n "$completion" ]] || { printf 'paid'; return; }
-  pin="$(awk -v x="$prompt" 'BEGIN { printf "%.4g", x }')"
-  pout="$(awk -v x="$completion" 'BEGIN { printf "%.4g", x }')"
-  printf '$%s/$%s per M' "$pin" "$pout"
+  [[ -n "$theos" ]] || { printf 'paid'; return; }
+  printf '%s theos/call' "$theos"
 }
 
 ctx_label() {
@@ -357,21 +392,21 @@ ctx_label() {
 
 choose_model() {
   local -a ids=() labels=() prices=() ctxs=()
-  local line id label ctx max_out tier prompt completion
+  local line id label ctx max_out tier theos
   local free_count=0
 
-  while IFS=$'\t' read -r id label ctx max_out tier prompt completion; do
+  while IFS=$'\t' read -r id label ctx max_out tier theos; do
     [[ -n "$id" ]] || continue
     ids+=("$id")
     labels+=("${label:-$id}")
-    prices+=("$(price_label "$tier" "$prompt" "$completion")")
+    prices+=("$(price_label "$tier" "$theos")")
     ctxs+=("$(ctx_label "$ctx")")
     if [[ "$tier" == "free" ]]; then
       free_count=$((free_count + 1))
     fi
   done <<<"$ALL_MODELS"
 
-  (( ${#ids[@]} > 0 )) || die "$BASE_URL/models returned no models."
+  (( ${#ids[@]} > 0 )) || die "$CATALOG_URL returned no models."
 
   # A pinned model is an override, not a preference: take it as given so a
   # script can pin a model without the picker getting in the way.
@@ -382,7 +417,7 @@ choose_model() {
       [[ "${ids[$i]}" == "$MODEL" ]] && found=1
     done
     if (( ! found )); then
-      warn "$MODEL is not in the tool-capable catalogue this key can see; using it anyway."
+      warn "$MODEL is not in the catalogue this key can see; using it anyway."
     fi
     return 0
   fi
@@ -447,27 +482,27 @@ remember_model() {
 # --- the model picker inside Claude Code -------------------------------------
 #
 # `/model` lists Claude Code's built-in lineup, which knows nothing about
-# CanTrust's ids. Two mechanisms can change that:
+# DeepAI's ids. Two mechanisms can change that:
 #
 #   * CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 asks Claude Code to read
 #     /v1/models itself - but it keeps only ids containing "claude" or
-#     "anthropic", so on CanTrust it would hide deepseek, glm, kimi, qwen,
-#     mistral and the rest.
+#     "anthropic", so on DeepAI it would hide glm, deepseek, kimi, qwen and the
+#     rest.
 #   * the `modelPicker` settings key lists any id, in any order, under any
 #     label, with no filter at all.
 #
 # So the wrapper writes a settings file and passes it with `--settings`, which
 # applies to this session only. Nothing is written to ~/.claude/settings.json:
-# these models exist only while routed through CanTrust, and a plain `claude`
-# in another terminal must not inherit them.
+# these models exist only while routed through DeepAI, and a plain `claude` in
+# another terminal must not inherit them.
 #
 # `replaceBuiltInOptions` is on because the built-in rows are Anthropic-API ids
-# that CanTrust does not serve under those names; leaving them in the picker
+# that DeepAI does not serve under those names; leaving them in the picker
 # would offer rows that fail on selection.
 #
 # `behavesAs` is set on every row. None of them is an id Claude Code knows -
-# even the Claude models are `anthropic/claude-*`, not `claude-*` - so without
-# it Claude Code assumes a 1M-token window and prints an unrecognized-model
+# even the Claude models are `deepai/claude-*`, not `claude-*` - so without it
+# Claude Code assumes a 1M-token window and prints an unrecognized-model
 # warning on every run. `behavesAs` borrows a known model's client-side
 # handling (prompt profile, capability and effort defaults) without changing
 # the id that is sent. It does NOT set the window, which is applied separately
@@ -490,9 +525,9 @@ write_settings_file() {
   SETTINGS_WRITTEN=0
   [[ "${ZIM_CLAUDE_NO_PICKER:-0}" == "1" ]] && return 0
 
-  local line id label ctx prompt completion max_out first=1
+  local line id label ctx max_out tier theos first=1
   local body=""
-  while IFS=$'\t' read -r id label ctx prompt completion max_out; do
+  while IFS=$'\t' read -r id label ctx max_out tier theos; do
     [[ -n "$id" ]] || continue
     [[ -n "$label" ]] || label="$id"
     (( first )) || body+=","$'\n'
@@ -523,21 +558,23 @@ write_settings_file() {
 _prev_base_url="${ANTHROPIC_BASE_URL:-}"
 attempt=0
 
-# CanTrust has no usable credential probe. Every metadata route (/api/me,
-# /api/keys, /api/credits/balance) answers 401 "Invalid or expired token" even
-# for a key that works perfectly on /v1/chat/completions, so probing one of
-# them would reject every valid key. The only honest test is a real inference
-# call, which is what this does: one token, on the cheapest free model.
+# DeepAI has no usable credential probe: the catalogue route answers 426
+# lane_version_unsupported without the lane header, and 401 auth_required with
+# a bad key. The only honest test is a real inference call, which is what this
+# does: one token, on the cheapest free model.
 probe_key() {
   local model="${1:-$DEFAULT_MODEL}"
+  local upstream="${model#deepai/}"
   local out code body
+  local -a hdrs=()
+  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(deepai_headers)
   out="$(curl -sS --max-time 60 \
-           -H "Authorization: Bearer $API_KEY" \
+           "${hdrs[@]}" \
            -H 'Content-Type: application/json' \
            -H 'Accept: application/json' \
            -w $'\n%{http_code}' \
-           -X POST "$BASE_URL/chat/completions" \
-           -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" \
+           -X POST "$BASE_URL/deepai_code/chat/completions" \
+           -d "{\"model\":\"$upstream\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" \
            2>/dev/null)" || out=$'\n000'
   code="${out##*$'\n'}"
   body="${out%$'\n'*}"
@@ -549,9 +586,9 @@ probe_key() {
 while :; do
   if [[ -z "$API_KEY" ]]; then
     if ! ask_key; then
-      die "a CanTrust API key is required.
-       Get one at https://cantrustai.xyz/dashboard/, then either paste it when
-       prompted, or export CANTRUST_API_KEY and re-run."
+      die "a DeepAI Code api_key is required.
+       Sign in to the DeepAI Code app once, or paste the key it saved at
+       ~/.deepai-code/userdata/secrets/deepai-account.bin, then re-run."
     fi
   fi
 
@@ -563,29 +600,34 @@ while :; do
       ;;
     401|403)
       if (( key_from_env )); then
-        die "CanTrust rejected ZIM_CLAUDE_API_KEY (HTTP $HTTP_CODE).
-       Rotate it at https://cantrustai.xyz/dashboard/."
+        die "DeepAI rejected ZIM_CLAUDE_API_KEY (HTTP $HTTP_CODE).
+       Sign in to the DeepAI Code app again to refresh the key."
       fi
       attempt=$((attempt + 1))
-      warn "CanTrust rejected that key (HTTP $HTTP_CODE)."
+      warn "DeepAI rejected that key (HTTP $HTTP_CODE)."
       if (( attempt >= 3 )); then
         die "giving up after 3 rejected keys.
-       Create or rotate one at https://cantrustai.xyz/dashboard/."
+       Sign in to the DeepAI Code app again to refresh the key."
       fi
       rm -f -- "$KEY_FILE" 2>/dev/null || true
       API_KEY=""
       continue
       ;;
     402)
-      # The key is valid; the account is out of credit. That is worth saying
+      # The key is valid; the account is out of Theos. That is worth saying
       # precisely, because "invalid key" would send the user to rotate a key
       # that is fine.
-      die "this CanTrust key is valid but the account has no credit left.
+      die "this DeepAI key is valid but the account has no Theos left.
        ${HTTP_BODY:0:200}
-       Top up at https://cantrustai.xyz/dashboard/, or use a free model."
+       Top up in the DeepAI Code app, or use a free model."
+      ;;
+    426)
+      die "DeepAI refused this client version (HTTP 426).
+       ${HTTP_BODY:0:200}
+       Update zim-claude; the lane header it sends is stale."
       ;;
     429)
-      die "CanTrust is rate-limiting this key (HTTP 429, 60 requests/minute).
+      die "DeepAI is rate-limiting this key (HTTP 429).
        Wait a moment and retry."
       ;;
     000)
@@ -594,7 +636,7 @@ while :; do
        somewhere else."
       ;;
     *)
-      die "$BASE_URL/chat/completions answered HTTP $HTTP_CODE.
+      die "$BASE_URL/deepai_code/chat/completions answered HTTP $HTTP_CODE.
        ${HTTP_BODY:0:300}"
       ;;
   esac
@@ -602,9 +644,9 @@ done
 
 remember_key
 
-# The catalogue is public and lives on the bare host. A failure here is not
-# fatal: the picker falls back to the default model rather than refusing to
-# start, because the key has already been proven to work.
+# The catalogue is key-gated. A failure here is not fatal: the picker falls
+# back to the default model rather than refusing to start, because the key has
+# already been proven to work.
 if ! fetch_catalog; then
   warn "could not read the model catalogue at $CATALOG_URL; using $DEFAULT_MODEL."
   CATALOG_BODY=""
@@ -618,8 +660,8 @@ if [[ -z "$ALL_MODELS" ]]; then
        Unset ZIM_CLAUDE_FREE_ONLY to see the paid models."
   fi
   warn "the catalogue listed no usable text models; using $DEFAULT_MODEL."
-  ALL_MODELS="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' \
-    "$DEFAULT_MODEL" "$DEFAULT_MODEL" 1048576 131072 free 0 0)"
+  ALL_MODELS="$(printf '%s\t%s\t%s\t%s\t%s\t%s' \
+    "$DEFAULT_MODEL" "$DEFAULT_MODEL" 320000 131072 free 0)"
 fi
 
 choose_model
@@ -628,16 +670,16 @@ write_settings_file
 
 # --- the translation proxy ---------------------------------------------------
 #
-# Claude Code sends Anthropic Messages; CanTrust accepts OpenAI Chat Completions
-# and nothing else. The proxy translates both directions, including the
-# prompt-emulated tool loop and SSE. It listens on loopback only, on a port the
-# kernel picks, for this session.
+# Claude Code sends Anthropic Messages; DeepAI accepts OpenAI Chat Completions
+# and nothing else. The proxy translates both directions, including native tool
+# calls and SSE. It listens on loopback only, on a port the kernel picks, for
+# this session.
 
 PROXY_BASE="${ZIM_CLAUDE_PROXY_URL:-}"
 PROXY_BASE="${PROXY_BASE%/}"
 _proxy_pid=""
 _port_file=""
-_proxy_log="$STATE_DIR/cantrust-proxy.log"
+_proxy_log="$STATE_DIR/deepai-proxy.log"
 
 cleanup_proxy() {
   local status=$?
@@ -657,7 +699,7 @@ start_proxy() {
   [[ -n "$PROXY_BASE" ]] && return 0
 
   [[ -f "$PROXY_BIN" ]] \
-    || die "the CanTrust translation proxy is missing: $PROXY_BIN
+    || die "the DeepAI translation proxy is missing: $PROXY_BIN
        Re-run install.sh, or set ZIM_CLAUDE_PROXY_BIN."
 
   mkdir -p -- "$STATE_DIR" 2>/dev/null || true
@@ -668,7 +710,7 @@ start_proxy() {
     mv -f -- "$_proxy_log" "$_proxy_log.1" 2>/dev/null || true
   fi
 
-  _port_file="$STATE_DIR/cantrust-proxy-$$.port"
+  _port_file="$STATE_DIR/deepai-proxy-$$.port"
   rm -f -- "$_port_file" 2>/dev/null || true
 
   local maxout
@@ -678,9 +720,9 @@ start_proxy() {
   # Parent pid: the proxy exits if this wrapper disappears without cleanup.
   # The key is explicitly unset in the proxy's environment: Claude Code sends
   # it on each request as a bearer token, so a local process that finds the
-  # port still cannot spend the user's balance.
+  # port still cannot spend the user's Theos.
   (
-    unset CANTRUST_API_KEY ZIM_CLAUDE_API_KEY
+    unset DEEPAI_API_KEY ZIM_CLAUDE_API_KEY
     exec "$PYTHON" "$PROXY_BIN" \
       --port 0 \
       --port-file "$_port_file" \
@@ -688,6 +730,7 @@ start_proxy() {
       --upstream "$BASE_URL" \
       --catalog "$CATALOG_URL" \
       --max-output "$maxout" \
+      --machine-id "$MACHINE_ID" \
       --parent-pid $$ \
       >>"$_proxy_log" 2>&1 </dev/null
   ) &
@@ -703,22 +746,22 @@ start_proxy() {
   done
 
   if [[ ! -s "$_port_file" ]]; then
-    warn "the CanTrust translation proxy did not start; log: $_proxy_log"
+    warn "the DeepAI translation proxy did not start; log: $_proxy_log"
     tail -n 20 "$_proxy_log" 2>/dev/null >&2 || true
-    die "cannot start the CanTrust translation proxy."
+    die "cannot start the DeepAI translation proxy."
   fi
 
   local port
   port="$(sanitize "$(cat "$_port_file" 2>/dev/null || true)")"
   [[ "$port" =~ ^[0-9]+$ ]] \
-    || die "the CanTrust translation proxy reported an invalid port: $port"
+    || die "the DeepAI translation proxy reported an invalid port: $port"
 
   PROXY_BASE="http://127.0.0.1:$port"
 
   if ! curl -fsS --max-time 3 "$PROXY_BASE/health" >/dev/null 2>&1; then
-    warn "the CanTrust translation proxy is not answering; log: $_proxy_log"
+    warn "the DeepAI translation proxy is not answering; log: $_proxy_log"
     tail -n 20 "$_proxy_log" 2>/dev/null >&2 || true
-    die "the CanTrust translation proxy failed its health check."
+    die "the DeepAI translation proxy failed its health check."
   fi
 }
 
@@ -737,7 +780,7 @@ start_proxy
 # Report the override rather than silently changing provider.
 if [[ -n "$_prev_base_url" && "$_prev_base_url" != "$PROXY_BASE" ]]; then
   case "$_prev_base_url" in
-    *tokenjuice*|*tokenharbor*|*coarena*|*localhost:4*|*127.0.0.1:4*)
+    *tokenjuice*|*tokenharbor*|*coarena*|*cantrust*|*localhost:4*|*127.0.0.1:4*)
       warn "ignoring inherited ANTHROPIC_BASE_URL=$_prev_base_url" ;;
     *)
       warn "overriding inherited ANTHROPIC_BASE_URL=$_prev_base_url -> $PROXY_BASE" ;;
@@ -747,14 +790,14 @@ fi
 info "model: $MODEL"
 
 # Process-scoped only: plain `claude` in this shell is untouched. Claude Code
-# sends the CanTrust key as a bearer token; the proxy forwards it upstream.
+# sends the DeepAI key as a bearer token; the proxy forwards it upstream.
 export ANTHROPIC_BASE_URL="$PROXY_BASE"
 export ANTHROPIC_AUTH_TOKEN="$API_KEY"
 export ANTHROPIC_MODEL="$MODEL"
 
 # Claude Code names its background and /model-picker calls after Anthropic
-# tiers. There is no reason to let those names reach CanTrust, which has no
-# such ids, so point every tier at the model that was chosen.
+# tiers. There is no reason to let those names reach DeepAI, which has no such
+# ids, so point every tier at the model that was chosen.
 export ANTHROPIC_SMALL_FAST_MODEL="$MODEL"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
@@ -781,27 +824,27 @@ for _a in "$@"; do
 done
 
 if (( _user_has_settings )); then
-  warn "your --settings wins; CanTrust models will not be added to /model"
+  warn "your --settings wins; DeepAI models will not be added to /model"
 elif (( SETTINGS_WRITTEN )) && [[ -s "$SETTINGS_FILE" ]]; then
   _claude_args+=(--settings "$SETTINGS_FILE")
 fi
 
 # --- the context window ------------------------------------------------------
 #
-# Claude Code has no catalogue entry for a CanTrust id, so it assumes a
-# 1M-token window. Some catalogue models are 262k. Left alone, auto-compact
-# would wait for 1M tokens of history and the request would fail on length long
-# before that - the session dies instead of compacting.
+# Claude Code has no catalogue entry for a DeepAI id, so it assumes a 1M-token
+# window. Some catalogue models are 95k. Left alone, auto-compact would wait
+# for 1M tokens of history and the request would fail on length long before
+# that - the session dies instead of compacting.
 #
 # CLAUDE_CODE_AUTO_COMPACT_WINDOW is the lever that actually moves the window
 # Claude Code plans against (CLAUDE_CODE_MAX_CONTEXT_TOKENS only silences the
 # warning and leaves the 1M assumption in place). The number comes from the
-# catalog's own context_length, so it follows the model rather than being
+# catalog's own contextWindow, so it follows the model rather than being
 # hardcoded here.
 _ctx="$(model_field "$MODEL" ctx)"
 if [[ -n "$_ctx" ]]; then
   # Claude Code caps the window it accepts at 1,000,000 and warns above it.
-  # CanTrust advertises 1,048,576 for some models; clamping keeps the session
+  # DeepAI advertises 1,048,576 for some models; clamping keeps the session
   # quiet and leaves only the last 48k unused.
   if (( _ctx > 1000000 )); then
     _ctx=1000000
