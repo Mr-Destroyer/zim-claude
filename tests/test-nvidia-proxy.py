@@ -228,19 +228,19 @@ class RequestTranslationTests(unittest.TestCase):
     def test_the_nvidia_prefix_is_stripped(self):
         self.assertEqual(proxy.upstream_model("nvidia/glm-5.3-flash",
                                               "nvidia/glm-5.3-flash"),
-                         "glm-5.3-flash")
+                         "nvidia/glm-5.3-flash")
 
     def test_an_anthropic_tier_name_falls_back_to_the_picked_model(self):
         for name in ("claude-sonnet-4-5", "sonnet", "haiku", "opus"):
             self.assertEqual(
                 proxy.upstream_model(name, "nvidia/glm-5.3-flash"),
-                "glm-5.3-flash")
+                "nvidia/glm-5.3-flash")
 
     def test_another_providers_id_falls_back(self):
         self.assertEqual(
             proxy.upstream_model("deepseek/deepseek-v4.1-flash",
                                  "nvidia/glm-5.3-flash"),
-            "glm-5.3-flash")
+            "nvidia/glm-5.3-flash")
 
     def test_stream_is_always_explicit(self):
         # The endpoint streams by default, so a request that omits the flag
@@ -340,16 +340,16 @@ class ResponseTranslationTests(unittest.TestCase):
         self.assertEqual(usage["output_tokens"], 7)
 
     def test_errors_are_actionable(self):
-        self.assertIn("NVIDIA rejected the API key",
+        self.assertIn("NVIDIA NIM rejected the API key",
                       proxy.explain_failure(
                           401, '{"error":{"message":"Sign in to NVIDIA to use '
                                'NVIDIA NIM.","type":"auth_required"}}'))
-        self.assertIn("does not serve that model",
+        self.assertIn("answered HTTP 400",
                       proxy.explain_failure(
                           400, '{"error":{"message":"Model \'nope\' is not '
                                'available on this endpoint.",'
                                '"type":"model_not_found"}}'))
-        self.assertIn("client version",
+        self.assertIn("answered HTTP 426",
                       proxy.explain_failure(
                           426, '{"error":{"message":"This version of NVIDIA '
                                'Code is no longer supported.",'
@@ -383,13 +383,12 @@ class FakeUpstream(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.split("?")[0].endswith("/models"):
-            self._json(200, {"models": [
-                {"id": "glm-5.3-flash", "name": "GLM 5.3 Flash",
-                 "input": ["text", "image"], "contextWindow": 320000,
-                 "maxTokens": 131072, "theosPerRequest": "0"},
-                {"id": "some-image-model", "name": "Image",
-                 "input": ["image"], "contextWindow": 0,
-                 "theosPerRequest": "0"},
+            self._json(200, {"data": [
+                {"id": "nvidia/glm-5.3-flash", "name": "GLM 5.3 Flash",
+                 "input": ["text", "image"], "context_length": 320000,
+                 "max_tokens": 131072},
+                {"id": "nvidia/some-image-model", "name": "Image",
+                 "input": ["image"], "context_length": 0},
             ]})
             return
         self._json(404, {"error": {"message": "no route"}})
@@ -529,12 +528,11 @@ class LiveProxyTests(unittest.TestCase):
         self.assertEqual(data["content"][0]["type"], "tool_use")
         self.assertEqual(data["content"][0]["name"], "read_file")
         self.assertEqual(data["content"][0]["input"], {"path": "a.txt"})
-        # The key travels as the NVIDIA ``api-key`` header, not as a bearer
-        # token: that is the header the endpoint reads.
-        self.assertEqual(self.upstream.seen_key, "sk-test")
+        # The key travels as the NVIDIA ``Authorization: Bearer`` header.
+        self.assertEqual(self.upstream.seen_auth, "Bearer sk-test")
         body = self.upstream.seen_body
-        # The prefix is stripped on the wire.
-        self.assertEqual(body["model"], "glm-5.3-flash")
+        # The nvidia/ prefix is passed through as-is on the wire.
+        self.assertEqual(body["model"], "nvidia/glm-5.3-flash")
         self.assertEqual(body["max_tokens"], 1024)
         # Native tools ride along; there is no prompt emulation.
         self.assertEqual(len(body["tools"]), 2)

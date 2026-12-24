@@ -770,6 +770,11 @@ class Handler(BaseHTTPRequestHandler):
                 mid = entry.get("id")
                 if not mid:
                     continue
+                # Image-only models are not usable by Claude Code and are
+                # filtered out of the catalogue the picker lists.
+                inputs = entry.get("input") or []
+                if inputs and all(i == "image" for i in inputs):
+                    continue
                 data.append({
                     "id": mid,
                     "object": "model",
