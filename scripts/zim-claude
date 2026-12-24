@@ -141,10 +141,6 @@ sanitize() {
 }
 
 # --- the machine id ----------------------------------------------------------
-#
-# The DeepAI Code app sends sha256(/etc/machine-id) as X-DeepAI-Code-Machine.
-# The endpoint answers without it (measured), but sending it keeps this client
-# shaped like the app it is standing in for.
 machine_id() {
   local raw=""
   if [[ -r /etc/machine-id ]]; then
@@ -160,7 +156,7 @@ MACHINE_ID="$(machine_id || true)"
 
 # --- the API key -------------------------------------------------------------
 
-API_KEY="${ZIM_CLAUDE_API_KEY:-${DEEPAI_API_KEY:-}}"
+API_KEY="${ZIM_CLAUDE_API_KEY:-${NVIDIA_API_KEY:-}}"
 API_KEY="$(sanitize "$API_KEY")"
 
 if [[ -z "$API_KEY" && -s "$KEY_FILE" ]]; then
@@ -170,35 +166,37 @@ fi
 # A key that arrived from the environment is not the user's to retype: if it is
 # rejected, say so and stop. Only a key typed at the prompt is worth re-asking.
 key_from_env=0
-[[ -n "${ZIM_CLAUDE_API_KEY:-}${DEEPAI_API_KEY:-}" ]] && key_from_env=1
+[[ -n "${ZIM_CLAUDE_API_KEY:-}${NVIDIA_API_KEY:-}" ]] && key_from_env=1
 
 # A key from a provider this package no longer routes to cannot work here, and
-# silently sending it to DeepAI would read as "your key is broken". Name the
-# real reason.
+# silently sending it to NVIDIA NIM would read as "your key is broken". Name
+# the real reason.
 case "$API_KEY" in
   ctai_*)
-    die "that is a CanTrust key (ctai_...), and this package now routes to DeepAI.
-       Save a DeepAI key with /deepai-api-setup, or sign in to the DeepAI Code app." ;;
+    die "that is a CanTrust key (ctai_...), and this package now routes to NVIDIA NIM.
+       Save an NVIDIA API key with /nvidia-api-setup." ;;
   coa_*)
-    die "that is a Coarena key (coa_...), and this package now routes to DeepAI.
-       Save a DeepAI key with /deepai-api-setup." ;;
+    die "that is a Coarena key (coa_...), and this package now routes to NVIDIA NIM.
+       Save an NVIDIA API key with /nvidia-api-setup." ;;
   tj_*)
     die "that is a Token Juice key (tj_...), and this package does not route there.
-       Save a DeepAI key with /deepai-api-setup." ;;
+       Save an NVIDIA API key with /nvidia-api-setup." ;;
   thk_*)
-    die "that is a TokenHarbor key (thk_...), and this package now routes to DeepAI.
-       Save a DeepAI key with /deepai-api-setup." ;;
+    die "that is a TokenHarbor key (thk_...), and this package now routes to NVIDIA NIM.
+       Save an NVIDIA API key with /nvidia-api-setup." ;;
   sk-ant-*)
-    die "that is an Anthropic key (sk-ant-...), and this package routes to DeepAI.
-       Save a DeepAI key with /deepai-api-setup." ;;
+    die "that is an Anthropic key (sk-ant-...), and this package routes to NVIDIA NIM.
+       Save an NVIDIA API key with /nvidia-api-setup." ;;
+  nvapi-*)
+    ;;
 esac
 
 # The same rule for the API root: pointing zim-claude at a provider this
 # package no longer supports is not a configuration worth running.
 case "${ZIM_CLAUDE_BASE_URL:-}" in
-  *cantrust*|*coarena*|*tokenjuice*|*tokenharbor*|*numes*)
+  *cantrust*|*coarena*|*tokenjuice*|*tokenharbor*|*numes*|*deepai*)
     die "ZIM_CLAUDE_BASE_URL names a provider this package no longer routes to.
-       Unset it to use DeepAI (https://api.deepai.org)." ;;
+       Unset it to use NVIDIA NIM (https://integrate.api.nvidia.com/v1)." ;;
 esac
 
 ask_key() {
