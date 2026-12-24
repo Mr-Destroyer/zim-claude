@@ -354,17 +354,11 @@ model_field() {
 MODEL=""
 ALL_MODELS=""
 
-# DeepAI marks each model "free" (theosPerRequest == "0") or paid (spends Theos
-# per call). The tier is what the user is really choosing between, so the tier
-# leads and the Theos cost follows.
+# NVIDIA NIM does not mark free vs paid in the catalogue, so the tier column
+# always reads "free". The user is choosing between models, not price tiers.
 price_label() {
   local tier="$1" theos="$2"
-  if [[ "$tier" == "free" ]]; then
-    printf 'free'
-    return
-  fi
-  [[ -n "$theos" ]] || { printf 'paid'; return; }
-  printf '%s theos/call' "$theos"
+  printf 'free'
 }
 
 ctx_label() {
@@ -469,31 +463,31 @@ remember_model() {
 # --- the model picker inside Claude Code -------------------------------------
 #
 # `/model` lists Claude Code's built-in lineup, which knows nothing about
-# DeepAI's ids. Two mechanisms can change that:
+# NVIDIA NIM's ids. Two mechanisms can change that:
 #
 #   * CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1 asks Claude Code to read
 #     /v1/models itself - but it keeps only ids containing "claude" or
-#     "anthropic", so on DeepAI it would hide glm, deepseek, kimi, qwen and the
+#     "anthropic", so on NVIDIA NIM it would hide nemotron, llama, and the
 #     rest.
 #   * the `modelPicker` settings key lists any id, in any order, under any
 #     label, with no filter at all.
 #
 # So the wrapper writes a settings file and passes it with `--settings`, which
 # applies to this session only. Nothing is written to ~/.claude/settings.json:
-# these models exist only while routed through DeepAI, and a plain `claude` in
-# another terminal must not inherit them.
+# these models exist only while routed through NVIDIA NIM, and a plain `claude`
+# in another terminal must not inherit them.
 #
 # `replaceBuiltInOptions` is on because the built-in rows are Anthropic-API ids
-# that DeepAI does not serve under those names; leaving them in the picker
+# that NVIDIA NIM does not serve under those names; leaving them in the picker
 # would offer rows that fail on selection.
 #
 # `behavesAs` is set on every row. None of them is an id Claude Code knows -
-# even the Claude models are `deepai/claude-*`, not `claude-*` - so without it
-# Claude Code assumes a 1M-token window and prints an unrecognized-model
-# warning on every run. `behavesAs` borrows a known model's client-side
-# handling (prompt profile, capability and effort defaults) without changing
-# the id that is sent. It does NOT set the window, which is applied separately
-# through CLAUDE_CODE_AUTO_COMPACT_WINDOW below.
+# even the Claude models are not served by NVIDIA NIM under those names - so
+# without it Claude Code assumes a 1M-token window and prints an
+# unrecognized-model warning on every run. `behavesAs` borrows a known model's
+# client-side handling (prompt profile, capability and effort defaults)
+# without changing the id that is sent. It does NOT set the window, which is
+# applied separately through CLAUDE_CODE_AUTO_COMPACT_WINDOW below.
 
 BEHAVES_AS="claude-sonnet-4-5"
 
@@ -545,10 +539,9 @@ write_settings_file() {
 _prev_base_url="${ANTHROPIC_BASE_URL:-}"
 attempt=0
 
-# DeepAI has no usable credential probe: the catalogue route answers 426
-# lane_version_unsupported without the lane header, and 401 auth_required with
-# a bad key. The only honest test is a real inference call, which is what this
-# does: one token, on the cheapest free model.
+# NVIDIA NIM has no usable credential probe: the catalogue route answers 401
+# without a valid key. The only honest test is a real inference call, which is
+# what this does: one token, on the default model.
 probe_key() {
   local model="${1:-$DEFAULT_MODEL}"
   local upstream="${model#deepai/}"
@@ -573,9 +566,8 @@ probe_key() {
 while :; do
   if [[ -z "$API_KEY" ]]; then
     if ! ask_key; then
-      die "a DeepAI Code api_key is required.
-       Sign in to the DeepAI Code app once, or paste the key it saved at
-       ~/.deepai-code/userdata/secrets/deepai-account.bin, then re-run."
+      die "a NVIDIA NIM api_key is required.
+       Get one from https://build.nvidia.com, then re-run."
     fi
   fi
 
@@ -587,34 +579,34 @@ while :; do
       ;;
     401|403)
       if (( key_from_env )); then
-        die "DeepAI rejected ZIM_CLAUDE_API_KEY (HTTP $HTTP_CODE).
-       Sign in to the DeepAI Code app again to refresh the key."
+        die "NVIDIA NIM rejected ZIM_CLAUDE_API_KEY (HTTP $HTTP_CODE).
+       Get a fresh key from https://build.nvidia.com."
       fi
       attempt=$((attempt + 1))
-      warn "DeepAI rejected that key (HTTP $HTTP_CODE)."
+      warn "NVIDIA NIM rejected that key (HTTP $HTTP_CODE)."
       if (( attempt >= 3 )); then
         die "giving up after 3 rejected keys.
-       Sign in to the DeepAI Code app again to refresh the key."
+       Get a fresh key from https://build.nvidia.com."
       fi
       rm -f -- "$KEY_FILE" 2>/dev/null || true
       API_KEY=""
       continue
       ;;
     402)
-      # The key is valid; the account is out of Theos. That is worth saying
+      # The key is valid; the account is out of credits. That is worth saying
       # precisely, because "invalid key" would send the user to rotate a key
       # that is fine.
-      die "this DeepAI key is valid but the account has no Theos left.
+      die "this NVIDIA NIM key is valid but the account has no credits left.
        ${HTTP_BODY:0:200}
-       Top up in the DeepAI Code app, or use a free model."
+       Add credits in the NVIDIA API catalog, or use a free model."
       ;;
-    426)
-      die "DeepAI refused this client version (HTTP 426).
+    404)
+      die "NVIDIA NIM does not serve the default model.
        ${HTTP_BODY:0:200}
-       Update zim-claude; the lane header it sends is stale."
+       Set ZIM_CLAUDE_MODEL to a model id from the NVIDIA API catalog."
       ;;
     429)
-      die "DeepAI is rate-limiting this key (HTTP 429).
+      die "NVIDIA NIM is rate-limiting this key (HTTP $HTTP_CODE).
        Wait a moment and retry."
       ;;
     000)
@@ -623,7 +615,7 @@ while :; do
        somewhere else."
       ;;
     *)
-      die "$BASE_URL/deepai_code/chat/completions answered HTTP $HTTP_CODE.
+      die "$BASE_URL/chat/completions answered HTTP $HTTP_CODE.
        ${HTTP_BODY:0:300}"
       ;;
   esac
@@ -657,16 +649,16 @@ write_settings_file
 
 # --- the translation proxy ---------------------------------------------------
 #
-# Claude Code sends Anthropic Messages; DeepAI accepts OpenAI Chat Completions
-# and nothing else. The proxy translates both directions, including native tool
-# calls and SSE. It listens on loopback only, on a port the kernel picks, for
-# this session.
+# Claude Code sends Anthropic Messages; NVIDIA NIM accepts OpenAI Chat
+# Completions and nothing else. The proxy translates both directions,
+# including native tool calls and SSE. It listens on loopback only, on a port
+# the kernel picks, for this session.
 
 PROXY_BASE="${ZIM_CLAUDE_PROXY_URL:-}"
 PROXY_BASE="${PROXY_BASE%/}"
 _proxy_pid=""
 _port_file=""
-_proxy_log="$STATE_DIR/deepai-proxy.log"
+_proxy_log="$STATE_DIR/nvidia-proxy.log"
 
 cleanup_proxy() {
   local status=$?
@@ -686,7 +678,7 @@ start_proxy() {
   [[ -n "$PROXY_BASE" ]] && return 0
 
   [[ -f "$PROXY_BIN" ]] \
-    || die "the DeepAI translation proxy is missing: $PROXY_BIN
+    || die "the NVIDIA NIM translation proxy is missing: $PROXY_BIN
        Re-run install.sh, or set ZIM_CLAUDE_PROXY_BIN."
 
   mkdir -p -- "$STATE_DIR" 2>/dev/null || true
@@ -697,7 +689,7 @@ start_proxy() {
     mv -f -- "$_proxy_log" "$_proxy_log.1" 2>/dev/null || true
   fi
 
-  _port_file="$STATE_DIR/deepai-proxy-$$.port"
+  _port_file="$STATE_DIR/nvidia-proxy-$$.port"
   rm -f -- "$_port_file" 2>/dev/null || true
 
   local maxout
@@ -707,9 +699,9 @@ start_proxy() {
   # Parent pid: the proxy exits if this wrapper disappears without cleanup.
   # The key is explicitly unset in the proxy's environment: Claude Code sends
   # it on each request as a bearer token, so a local process that finds the
-  # port still cannot spend the user's Theos.
+  # port still cannot spend the user's credits.
   (
-    unset DEEPAI_API_KEY ZIM_CLAUDE_API_KEY
+    unset NVIDIA_API_KEY ZIM_CLAUDE_API_KEY
     exec "$PYTHON" "$PROXY_BIN" \
       --port 0 \
       --port-file "$_port_file" \
@@ -717,7 +709,6 @@ start_proxy() {
       --upstream "$BASE_URL" \
       --catalog "$CATALOG_URL" \
       --max-output "$maxout" \
-      --machine-id "$MACHINE_ID" \
       --parent-pid $$ \
       >>"$_proxy_log" 2>&1 </dev/null
   ) &
@@ -733,22 +724,22 @@ start_proxy() {
   done
 
   if [[ ! -s "$_port_file" ]]; then
-    warn "the DeepAI translation proxy did not start; log: $_proxy_log"
+    warn "the NVIDIA NIM translation proxy did not start; log: $_proxy_log"
     tail -n 20 "$_proxy_log" 2>/dev/null >&2 || true
-    die "cannot start the DeepAI translation proxy."
+    die "cannot start the NVIDIA NIM translation proxy."
   fi
 
   local port
   port="$(sanitize "$(cat "$_port_file" 2>/dev/null || true)")"
   [[ "$port" =~ ^[0-9]+$ ]] \
-    || die "the DeepAI translation proxy reported an invalid port: $port"
+    || die "the NVIDIA NIM translation proxy reported an invalid port: $port"
 
   PROXY_BASE="http://127.0.0.1:$port"
 
   if ! curl -fsS --max-time 3 "$PROXY_BASE/health" >/dev/null 2>&1; then
-    warn "the DeepAI translation proxy is not answering; log: $_proxy_log"
+    warn "the NVIDIA NIM translation proxy is not answering; log: $_proxy_log"
     tail -n 20 "$_proxy_log" 2>/dev/null >&2 || true
-    die "the DeepAI translation proxy failed its health check."
+    die "the NVIDIA NIM translation proxy failed its health check."
   fi
 }
 
@@ -777,14 +768,14 @@ fi
 info "model: $MODEL"
 
 # Process-scoped only: plain `claude` in this shell is untouched. Claude Code
-# sends the DeepAI key as a bearer token; the proxy forwards it upstream.
+# sends the NVIDIA key as a bearer token; the proxy forwards it upstream.
 export ANTHROPIC_BASE_URL="$PROXY_BASE"
 export ANTHROPIC_AUTH_TOKEN="$API_KEY"
 export ANTHROPIC_MODEL="$MODEL"
 
 # Claude Code names its background and /model-picker calls after Anthropic
-# tiers. There is no reason to let those names reach DeepAI, which has no such
-# ids, so point every tier at the model that was chosen.
+# tiers. There is no reason to let those names reach NVIDIA NIM, which has no
+# such ids, so point every tier at the model that was chosen.
 export ANTHROPIC_SMALL_FAST_MODEL="$MODEL"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
@@ -811,28 +802,28 @@ for _a in "$@"; do
 done
 
 if (( _user_has_settings )); then
-  warn "your --settings wins; DeepAI models will not be added to /model"
+  warn "your --settings wins; NVIDIA NIM models will not be added to /model"
 elif (( SETTINGS_WRITTEN )) && [[ -s "$SETTINGS_FILE" ]]; then
   _claude_args+=(--settings "$SETTINGS_FILE")
 fi
 
 # --- the context window ------------------------------------------------------
 #
-# Claude Code has no catalogue entry for a DeepAI id, so it assumes a 1M-token
-# window. Some catalogue models are 95k. Left alone, auto-compact would wait
+# Claude Code has no catalogue entry for a NVIDIA id, so it assumes a 1M-token
+# window. Some catalogue models are smaller. Left alone, auto-compact would wait
 # for 1M tokens of history and the request would fail on length long before
 # that - the session dies instead of compacting.
 #
 # CLAUDE_CODE_AUTO_COMPACT_WINDOW is the lever that actually moves the window
 # Claude Code plans against (CLAUDE_CODE_MAX_CONTEXT_TOKENS only silences the
 # warning and leaves the 1M assumption in place). The number comes from the
-# catalog's own contextWindow, so it follows the model rather than being
+# catalog's own context_length, so it follows the model rather than being
 # hardcoded here.
 _ctx="$(model_field "$MODEL" ctx)"
 if [[ -n "$_ctx" ]]; then
   # Claude Code caps the window it accepts at 1,000,000 and warns above it.
-  # DeepAI advertises 1,048,576 for some models; clamping keeps the session
-  # quiet and leaves only the last 48k unused.
+  # NVIDIA NIM advertises up to 1,048,576 for some models; clamping keeps the
+  # session quiet and leaves only the last 48k unused.
   if (( _ctx > 1000000 )); then
     _ctx=1000000
   fi
