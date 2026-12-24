@@ -54,7 +54,7 @@ SSE out). It reads `ANTHROPIC_BASE_URL` and will happily talk to anything that
 answers that protocol correctly.
 
 NVIDIA NIM is not Anthropic. It is an **OpenAI Chat Completions** endpoint at
-`https://api.nvidia.org/nvidia_code/chat/completions`, and it has **no**
+`https://integrate.api.nvidia.com/v1/chat/completions`, and it has **no**
 `/v1/messages` route at all. Point `ANTHROPIC_BASE_URL` at it and every single
 turn 404s.
 
@@ -139,10 +139,9 @@ is completely untouched.
                │
                ▼ OpenAI Chat Completions
    ┌───────────────────────────────────────────────────────────────────────────────┐
-   │ api.nvidia.org                                                                │
-   │ POST /nvidia_code/chat/completions                                            │
-   │ api-key  ·  X-NVIDIA-Code-Theos: 7  ·  X-NVIDIA-Code-Instance: 000...0        │
-   │ X-NVIDIA-Code-Machine: sha256(machine id)                                     │
+   │ integrate.api.nvidia.com/v1                                                                │
+   │ POST /v1/chat/completions                                                     │
+   │ Authorization: Bearer <nvidia key>                                            │
    │ 32 text models  ·  11 free  ·  native tool_calls  ·  SSE streaming            │
    └───────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -150,7 +149,7 @@ is completely untouched.
 ### The request lifecycle, as a sequence
 
 ```
-  claude                        zim-claude                    proxy                       api.nvidia.org
+  claude                        zim-claude                    proxy                       integrate.api.nvidia.com/v1
   ┼                             ┼                             ┼                           ┼
   │                             │                             │                           │
   │                             ├─────────────────────────────▶                           │
@@ -173,10 +172,10 @@ is completely untouched.
   │                             │                             │   tool_use -> tool_calls  │
   │                             │                             │   tool_result -> tool     │
   │                             │                             │   stream: true (always)   │
-  │                             │                             │   strip nvidia/ prefix    │
+  │                             │                             │   pass nvidia/ id through    │
   │                             │                             │                           │
   │                             │                             ├───────────────────────────▶
-  │                             │                             │ POST /nvidia_code/chat/...│
+  │                             │                             │ POST /v1/chat/completions│
   │                             │                             │                           │
   │                             │                             ◀───────────────────────────┤
   │                             │                             │ SSE delta.content         │
@@ -351,14 +350,14 @@ answers **`426 lane_version_unsupported`** when they are missing or stale.
 
 ## 0x03 — The catalogue
 
-[NVIDIA NIM](https://api.nvidia.org) is the desktop app's inference backend,
+[NVIDIA NIM](https://integrate.api.nvidia.com/v1) is the desktop app's inference backend,
 and its models are reachable directly. The catalogue currently lists **32 text
 models, 11 of them free** (`theosPerRequest == "0"` — zero Theos per call,
 unmetered).
 
 ```
   ┌──────────────────────────────────────────────────────────────────────┐
-  │  GET https://api.nvidia.org/nvidia_code/models                       │
+  │  GET https://integrate.api.nvidia.com/v1/models                       │
   │                                                                      │
   │  key-gated  ·  not public  ·  not under /v1  ·  {"models": [...]}    │
   │                                                                      │
@@ -544,10 +543,10 @@ differently from Anthropic, and each is worth knowing when something goes wrong.
   │     env → state dir → NVIDIA NIM app's saved secret → prompt         │
   ├───────────────────────────────────────────────────────────────────────┤
   │  2. probe it with a real inference call                               │
-  │     POST /nvidia_code/chat/completions   max_tokens: 1                │
+  │     POST /v1/chat/completions   max_tokens: 1                │
   ├───────────────────────────────────────────────────────────────────────┤
   │  3. fetch the catalogue                                               │
-  │     GET /nvidia_code/models   (key-gated)                             │
+  │     GET /v1/models   (key-gated)                             │
   ├───────────────────────────────────────────────────────────────────────┤
   │  4. pick a model                                                      │
   │     free first, then by Theos cost, then by id                        │
@@ -563,9 +562,9 @@ differently from Anthropic, and each is worth knowing when something goes wrong.
   └───────────────────────────────────────────────────────────────────────┘
 ```
 
-**① The API root is `https://api.nvidia.org`.**
+**① The API root is `https://integrate.api.nvidia.com/v1`.**
 
-Chat lives at `/nvidia_code/chat/completions`. There is **no** Anthropic
+Chat lives at `/v1/chat/completions`. There is **no** Anthropic
 Messages route. That is why the wrapper starts the translation proxy rather
 than exporting the upstream URL directly.
 
@@ -589,7 +588,7 @@ That also makes the failure modes precise:
 
 **③ The catalogue is fetched from the bare host, with the key.**
 
-`GET https://api.nvidia.org/nvidia_code/models` is **key-gated** — it is not
+`GET https://integrate.api.nvidia.com/v1/models` is **key-gated** — it is not
 public, and it is not under `/v1`, which is why the wrapper carries a separate
 `ZIM_CLAUDE_CATALOG_URL`. The response is a `{"models": [...]}` object, and each
 entry carries its own `theosPerRequest`, `contextWindow`, `maxTokens` and `input`
@@ -612,7 +611,7 @@ rather than shown as a menu.
     │                                                                    │
     │   $ zim-claude                                                     │
     │                                                                    │
-    │   ▸ 32 text models on api.nvidia.org — 11 free                     │
+    │   ▸ 32 text models on integrate.api.nvidia.com/v1 — 11 free                     │
     │                                                                    │
     │     1) nvidia/claude-haiku-5-5       Claude Haiku 5.5   free   95k │
     │     2) nvidia/nvidia-cyber           NVIDIA Cyber       free  320k │
@@ -1086,7 +1085,7 @@ together:
 
 | | CLI (NVIDIA) | Optional LiteLLM proxies |
 |---|---|---|
-| Route | `claude` → local Python proxy → `api.nvidia.org` | `:4000` CLI, `:4002` Claude Desktop |
+| Route | `claude` → local Python proxy → `integrate.api.nvidia.com/v1` | `:4000` CLI, `:4002` Claude Desktop |
 | Config | `%USERPROFILE%\.local\share\zim-claude\` | `%USERPROFILE%\tokenjuice\litellm-config*.yaml` |
 | Credential | `%USERPROFILE%\.local\share\zim-claude\nvidia.key` | `%USERPROFILE%\tokenjuice\source` |
 | Log | `...\nvidia-proxy.log` | `...\logs\cli.log`, `...\logs\desktop.log` |
@@ -1244,8 +1243,8 @@ Configure it through environment variables:
 |---|---|---|
 | `ZIM_CLAUDE_API_KEY` | (unset) | your NVIDIA key; skips the prompt and is never cached (`NVIDIA_API_KEY` works too) |
 | `ZIM_CLAUDE_MODEL` | `nvidia/glm-5.3-flash` | pin a model id to skip the picker |
-| `ZIM_CLAUDE_BASE_URL` | `https://api.nvidia.org` | the API root; naming an old provider is refused |
-| `ZIM_CLAUDE_CATALOG_URL` | `https://api.nvidia.org/nvidia_code/models` | the key-gated catalogue; it is not under `/v1` |
+| `ZIM_CLAUDE_BASE_URL` | `https://integrate.api.nvidia.com/v1` | the API root; naming an old provider is refused |
+| `ZIM_CLAUDE_CATALOG_URL` | `https://integrate.api.nvidia.com/v1/models` | the key-gated catalogue under `/v1` |
 | `ZIM_CLAUDE_BIN` | `claude` on `PATH` | which claude to run |
 | `ZIM_CLAUDE_STATE_DIR` | `~/.local/share/zim-claude` | cached key, last pick and the settings file |
 | `ZIM_CLAUDE_NO_PICKER` | `0` | set to `1` to leave `/model` alone (and stop passing `--settings`) |
@@ -1333,7 +1332,7 @@ NVIDIA_API_KEY=… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
 Run the proxy by hand to see its stderr:
 
 ```bash
-python3 ~/.local/bin/zim-claude-nvidia-proxy --port 0 --upstream https://api.nvidia.org
+python3 ~/.local/bin/zim-claude-nvidia-proxy --port 0 --upstream https://integrate.api.nvidia.com/v1
 ```
 
 ### Windows-specific
@@ -1526,7 +1525,7 @@ and reach NVIDIA on the back.
   ┌──────────────────────────────────────────────────────────────────────┐
   │                                                                      │
   │   $ zim-claude                                                       │
-  │   ▸ 32 text models on api.nvidia.org — 11 free                       │
+  │   ▸ 32 text models on integrate.api.nvidia.com/v1 — 11 free                       │
   │   select 1-32 [4]: 4                                                 │
   │                                                                      │
   │   [ok] key        [ok] catalogue    [ok] proxy 127.0.0.1:41237       │
