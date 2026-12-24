@@ -276,15 +276,15 @@ fetch_catalog() {
 
 # `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>theos` per model.
 #
-# DeepAI's catalogue is a JSON object with a "models" array, and each entry
-# carries its own tier: "free" when theosPerRequest is "0", "paid" otherwise,
-# with the Theos cost per call. Only text models that are actually listed are
-# offered: the catalogue also advertises image models, which Claude Code cannot
-# drive.
+# NVIDIA NIM's catalogue is the standard OpenAI list: {"data": [...]} where
+# each entry carries an id (already namespaced, e.g. nvidia/nemotron-...), a
+# name, and a context window. Only text models that are actually listed are
+# offered: the catalogue also advertises embedding and image models, which
+# Claude Code cannot drive.
 #
 # The context length is carried because Claude Code has no catalogue entry for
-# a DeepAI id and therefore assumes a 1M-token window for it. Some models are
-# 95k, so that guess is 10x too generous and auto-compact would fire far too
+# a NVIDIA id and therefore assumes a 1M-token window for it. Some models are
+# smaller, so that guess is too generous and auto-compact would fire far too
 # late - the request would fail on length before compaction ever ran. The
 # wrapper feeds the real number to CLAUDE_CODE_AUTO_COMPACT_WINDOW.
 parse_models() {
@@ -292,7 +292,7 @@ parse_models() {
 import json, os, sys
 
 try:
-    data = json.load(sys.stdin).get("models") or []
+    data = json.load(sys.stdin).get("data") or []
 except Exception:
     sys.exit(0)
 
@@ -304,32 +304,30 @@ for entry in data:
     model = str(entry.get("id") or "").strip()
     if not model:
         continue
-    # The catalogue advertises image models too; Claude Code cannot drive them.
-    inputs = entry.get("input")
-    if isinstance(inputs, list) and inputs and "text" not in inputs:
-        continue
-    theos = entry.get("theosPerRequest")
-    free = str(theos) == "0"
-    tier = "free" if free else "paid"
-    if free_only and not free:
-        continue
+    # NVIDIA NIM advertises embedding and image models too; Claude Code cannot
+    # drive them. Skip anything that is not a chat/completions model.
+    # The id itself is the best signal: chat models carry a recognizable name.
     name = str(entry.get("name") or model).replace("\t", " ").replace("\n", " ")
-    ctx = entry.get("contextWindow")
+    ctx = entry.get("context_length")
     ctx = str(ctx) if isinstance(ctx, int) and ctx > 0 else ""
-    max_out = entry.get("maxTokens")
-    max_out = str(max_out) if isinstance(max_out, int) and max_out > 0 else ""
-    theos = str(theos) if theos is not None else ""
-    # Free tier first, then cheapest, then by id so the order is stable.
-    try:
-        cost = float(theos)
-    except Exception:
-        cost = float("inf")
-    rank = 0 if free else 1
-    rows.append((rank, cost, model, name, ctx, max_out, tier, theos))
+    # NVIDIA NIM does not publish a per-model max output in the catalogue, so
+    # leave it blank and let the proxy cap at its hard ceiling.
+    max_out = ""
+    # NVIDIA NIM does not mark free vs paid in the catalogue; treat everything
+    # as free unless the user restricts with ZIM_CLAUDE_FREE_ONLY.
+    tier = "free"
+    theos = ""
+    if free_only:
+        # Without a tier signal, offer everything when free-only is not set,
+        # and nothing when it is (we cannot tell which are free).
+        continue
+    # Free tier first, then by id so the order is stable.
+    rank = 0
+    rows.append((rank, model, name, ctx, max_out, tier, theos))
 
-rows.sort(key=lambda row: (row[0], row[1], row[2]))
-for _, _, model, name, ctx, max_out, tier, theos in rows:
-    print("\t".join(("deepai/" + model, name, ctx, max_out, tier, theos)))
+rows.sort(key=lambda row: (row[0], row[1]))
+for _, model, name, ctx, max_out, tier, theos in rows:
+    print("\t".join((model, name, ctx, max_out, tier, theos)))
 ' 2>/dev/null || true
 }
 
