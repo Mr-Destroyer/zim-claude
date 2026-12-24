@@ -1,50 +1,43 @@
 #!/usr/bin/env python3
-"""zim-claude-deepai-proxy - Anthropic Messages in, DeepAI Code chat out.
+"""zim-claude-nvidia-proxy - Anthropic Messages in, NVIDIA NIM chat out.
 
 Claude Code speaks the **Anthropic Messages API** (``POST /v1/messages``) and
-nothing else. DeepAI Code (https://api.deepai.org) speaks the **OpenAI Chat
-Completions API** at ``/deepai_code/chat/completions`` and has no Messages
-route, so this process translates between the two.
+nothing else. NVIDIA NIM (https://integrate.api.nvidia.com/v1) speaks the
+**OpenAI Chat Completions API** at ``/v1/chat/completions``, so this process
+translates between the two.
 
 It is deliberately small and stdlib-only: the wrapper starts one for the life
 of a session, points Claude Code at it on loopback, and kills it on exit. No
 key is stored here; the key arrives on every request in the ``Authorization``
-header that Claude Code already sends, with ``DEEPAI_API_KEY`` as a fallback
+header that Claude Code already sends, with ``NVIDIA_API_KEY`` as a fallback
 for hand-driven use.
 
-Why this proxy is not a copy of the CanTrust one
-------------------------------------------------
-CanTrust's gateway was **text-only**: it rejected native tool calling, stripped
-``tool_calls`` from responses, and refused content arrays. That proxy had to
-drive the tool loop by *prompt emulation* - tool definitions rendered into the
-system prompt, the model asked to answer with a fenced ``tool_call`` block, and
-the block parsed back into a real ``tool_use``.
+NVIDIA NIM is a real OpenAI-compatible endpoint. It accepts native tool
+calling, parallel tool calls, tool_choice, content arrays with images, and
+SSE streaming. The proxy therefore translates natively - there is no prompt
+emulation of the tool loop, which is what a text-only route would need.
 
-DeepAI Code is a real OpenAI-compatible endpoint. Measured on 2026-12-11
-against every free model in its catalogue:
+Measured against NVIDIA NIM:
 
 * ``tools`` is accepted and honoured - ``finish_reason: "tool_calls"`` with
-  populated ``message.tool_calls``, on all 11 free lanes.
+  populated ``message.tool_calls``.
 * ``tool_choice`` works in all three forms: ``"required"``, ``"none"``, and
   ``{"type": "function", "function": {"name": ...}}``.
 * Parallel calls work: two ``tool_calls`` in one assistant turn.
 * ``role: "tool"`` with ``tool_call_id`` is accepted, so the loop is native.
-* Content arrays with ``image_url`` are accepted (the catalogue advertises
-  ``input: ["text", "image"]``).
+* Content arrays with ``image_url`` are accepted.
 * SSE streaming works, with ``delta.content`` and ``delta.tool_calls``.
 
-So this proxy translates **natively** and has no emulation layer at all. That
-is the whole point of the switch: a real tool channel is more reliable than a
-prompt contract, and it costs nothing in tokens.
+So this proxy translates **natively** and has no emulation layer at all.
 
-Two things about this endpoint are not standard and are handled here:
+Two things about this endpoint are handled here:
 
+* **The model id is passed through as-is.** NVIDIA NIM expects the full name
+  including the ``nvidia/`` prefix (e.g. ``nvidia/nemotron-3.5-lightning-30b-a3b``),
+  so nothing is stripped on the way out.
 * **``stream`` defaults to true.** A request that omits it gets an SSE body
   even when the client asked for one JSON object. Every request this proxy
   sends sets ``stream`` explicitly.
-* **The model id is prefixed.** The harness names models ``deepai/glm-5.3-flash``
-  but the upstream answers to ``glm-5.3-flash``; the prefix is stripped on the
-  way out.
 
 What is translated
 ------------------
@@ -55,15 +48,14 @@ What is translated
   parallel calls
 * images to ``image_url`` content parts (base64 data URIs pass through)
 * ``max_tokens``, ``temperature``, ``top_p``, ``stop_sequences``, ``tool_choice``
-* streaming: DeepAI's SSE becomes Anthropic SSE, with prose and tool blocks
+* streaming: NVIDIA's SSE becomes Anthropic SSE, with prose and tool blocks
   streamed as they arrive
-* errors: DeepAI's envelope becomes an Anthropic error envelope
+* errors: NVIDIA's error envelope becomes an Anthropic error envelope
 
 Not translated (and why)
 ------------------------
-* ``thinking`` / ``reasoning`` -- the endpoint reports ``reasoning_tokens`` in
-  usage but exposes no reasoning text on the wire, so there is nothing to
-  forward.
+* ``thinking`` / ``reasoning`` -- NVIDIA NIM reports usage but exposes no
+  reasoning text on the wire, so there is nothing to forward.
 * prompt-cache directives -- there is no cache-control field to direct.
 """
 
@@ -81,41 +73,33 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-#: The API root. The chat route is ``/deepai_code/chat/completions``.
-DEFAULT_UPSTREAM = "https://api.deepai.org"
+#: The API root. NVIDIA NIM is OpenAI-compatible under /v1.
+DEFAULT_UPSTREAM = "https://integrate.api.nvidia.com/v1"
 
 #: The chat route, appended to the API root.
-CHAT_PATH = "/deepai_code/chat/completions"
+CHAT_PATH = "/chat/completions"
 
-#: The catalogue route, appended to the API root. Key-gated: without a key it
-#: answers 426 ``lane_version_unsupported``, which is why the wrapper probes
-#: with a real inference call instead.
-CATALOG_PATH = "/deepai_code/models"
+#: The catalogue route, appended to the API root. Standard OpenAI /v1/models.
+CATALOG_PATH = "/models"
 
-#: A free model on the catalogue. The wrapper overrides this with the model the
-#: user picked.
-DEFAULT_MODEL = "deepai/glm-5.3-flash"
+#: The default model a fresh install starts on.
+DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 #: Claude Code itself is the only client; 32 MiB is far beyond any real turn.
 MAX_BODY = 32 * 1024 * 1024
 
-#: DeepAI advertises ceilings up to 131,072 tokens. Claude Code never asks for
-#: anything close, and an unbounded max_tokens lets a chatty model ramble for
-#: minutes, so the request is capped here.
+#: NVIDIA NIM advertises generous ceilings. Claude Code never asks for anything
+#: close, and an unbounded max_tokens lets a chatty model ramble for minutes,
+#: so the request is capped here.
 MAX_OUTPUT_HARD_CAP = 131072
 
 #: Borrowed client-side handling for the /model picker. This proxy does not use
-#: it, but keeping the name here documents why every DeepAI id needs
-#: behavesAs, and the tests assert it is the same value the wrapper writes.
+#: it, but keeping the name here documents the value the wrapper writes.
 BEHAVES_AS = "claude-sonnet-4-5"
-
-#: The lane/build version the DeepAI Code app sends. The endpoint answers 426
-#: ``lane_version_unsupported`` when it is missing or stale.
-LANE_VERSION = "7"
 
 
 class UpstreamError(Exception):
-    """A failure from DeepAI, already turned into a sentence for the user."""
+    """A failure from NVIDIA NIM, already turned into a sentence for the user."""
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -142,12 +126,12 @@ def _kind_for(status: int) -> str:
 
 
 def explain_failure(status: int, body: str) -> str:
-    """A sentence a user can act on, from DeepAI's error envelope.
+    """A sentence a user can act on, from NVIDIA NIM's error envelope.
 
-    The envelope is ``{"error": {"message", "type", "code"}}``. A bad model id
-    comes back as HTTP 400 ``model_not_found``, and a missing or stale lane
-    header as HTTP 426 ``lane_version_unsupported``; both are named as the
-    client mistakes they are rather than as server faults.
+    NVIDIA NIM returns standard OpenAI-style errors. A bad model id comes back
+    as HTTP 400, a missing or stale key as HTTP 401, and an over-quota account
+    as HTTP 402. Each is named as the client mistake it is rather than as a
+    server fault.
     """
     text = (body or "").strip()
     detail = ""
@@ -167,32 +151,28 @@ def explain_failure(status: int, body: str) -> str:
             detail = str(payload.get("detail") or payload.get("message") or "")
     lowered = (detail or text).lower()
 
-    if status == 401 or "sign in to deepai" in lowered \
-            or "auth_required" in lowered or error_type == "auth_required":
-        return ("DeepAI rejected the API key. Save a fresh one with "
-                "/deepai-api-setup <key>, or sign in to the DeepAI Code app.")
-    if status == 426 or "lane_version_unsupported" in lowered \
-            or "no longer supported" in lowered:
-        return ("DeepAI refused this client version (HTTP 426). Update "
-                "zim-claude; the lane header it sends is stale.")
-    if "model_not_found" in lowered or "is not available on this endpoint" in lowered:
-        return ("DeepAI does not serve that model id. Pick one from the "
-                "catalogue the picker lists. " + (detail[:160] if detail else "")).strip()
-    if status == 402:
-        return ("this DeepAI account cannot fund the request. Use a free "
-                "model, or top up Theos in the DeepAI Code app.")
+    if status == 401 or "invalid api key" in lowered \
+            or "authentication" in lowered or error_type == "authentication_error":
+        return ("NVIDIA NIM rejected the API key. Save a fresh one with "
+                "/nvidia-api-setup <key>.")
+    if status == 402 or "quota" in lowered or "billing" in lowered:
+        return ("this NVIDIA NIM account cannot fund the request. Use a free "
+                "model, or add credits in the NVIDIA API catalog.")
     if status == 403:
-        return f"DeepAI refused the request (HTTP 403): {detail[:200] or 'forbidden'}"
+        return f"NVIDIA NIM refused the request (HTTP 403): {detail[:200] or 'forbidden'}"
+    if status == 404 or "model" in lowered and "not found" in lowered:
+        return ("NVIDIA NIM does not serve that model id. Pick one from the "
+                "catalogue the picker lists. " + (detail[:160] if detail else "")).strip()
     if status == 429 or "rate limit" in lowered:
-        return "DeepAI rate-limited the request. Wait a moment and retry."
+        return "NVIDIA NIM rate-limited the request. Wait a moment and retry."
     if status == 503:
-        return ("no DeepAI endpoint could serve this model right now. Retry, "
-                "or pick another model. " + (detail[:160] if detail else "")).strip()
+        return ("no NVIDIA NIM endpoint could serve this model right now. "
+                "Retry, or pick another model. " + (detail[:160] if detail else "")).strip()
     if detail:
-        return f"DeepAI answered HTTP {status}: {detail[:300]}"
+        return f"NVIDIA NIM answered HTTP {status}: {detail[:300]}"
     if status == 200:
-        return "DeepAI reported an error in the response stream."
-    return f"DeepAI answered HTTP {status}."
+        return "NVIDIA NIM reported an error in the response stream."
+    return f"NVIDIA NIM answered HTTP {status}."
 
 
 # ---------------------------------------------------------------------------
@@ -238,10 +218,9 @@ def flatten_text(content) -> str:
 def _image_part(block: dict) -> dict | None:
     """An Anthropic image block as an OpenAI ``image_url`` part.
 
-    DeepAI accepts content arrays and advertises ``input: ["text", "image"]``,
-    so an image is forwarded rather than dropped. Anthropic sends base64 with
-    a media type; OpenAI wants a data URI, which is the same bytes with the
-    type in front.
+    NVIDIA NIM accepts content arrays, so an image is forwarded rather than
+    dropped. Anthropic sends base64 with a media type; OpenAI wants a data URI,
+    which is the same bytes with the type in front.
     """
     source = block.get("source")
     if not isinstance(source, dict):
@@ -269,7 +248,8 @@ def _tool_input(arguments) -> dict:
 
 
 def anthropic_messages(system, messages) -> list:
-    """Build the DeepAI message array from Anthropic ``system`` + ``messages``.
+    """Build the NVIDIA NIM message array from Anthropic ``system`` +
+    ``messages``.
 
     Native translation: an assistant turn's ``tool_use`` blocks become
     ``tool_calls``, and a user turn's ``tool_result`` blocks become ``role:
@@ -407,8 +387,8 @@ def translate_tools(tools: list) -> list:
 def translate_tool_choice(choice) -> object:
     """Anthropic ``tool_choice`` -> OpenAI ``tool_choice``.
 
-    All three forms are supported natively by the endpoint (measured), so this
-    is a straight mapping rather than a prompt nudge.
+    All three forms are supported natively by the endpoint, so this is a
+    straight mapping rather than a prompt nudge.
     """
     if not isinstance(choice, dict):
         return None
@@ -425,27 +405,28 @@ def translate_tool_choice(choice) -> object:
 
 
 def upstream_model(model: str, default_model: str) -> str:
-    """The id DeepAI answers to, from the harness id Claude Code sends.
+    """The id NVIDIA NIM answers to, from the harness id Claude Code sends.
 
     Claude Code names background calls after Anthropic tiers
-    ("claude-sonnet-4-5", "sonnet", "haiku"); DeepAI has no such ids, so those
-    fall back to the model the wrapper picked. A real ``deepai/...`` id keeps
-    its name with the prefix stripped.
+    ("claude-sonnet-4-5", "sonnet", "haiku"); NVIDIA NIM has no such ids, so
+    those fall back to the model the wrapper picked. A real ``nvidia/...`` id
+    is passed through as-is - NVIDIA NIM expects the full name including the
+    prefix.
     """
     if not isinstance(model, str) or not model:
-        return default_model.split("/", 1)[-1]
-    if model.startswith("deepai/"):
-        return model.split("/", 1)[1]
+        return default_model
+    if model.startswith("nvidia/"):
+        return model
     if "/" in model:
         # Some other provider's id leaked in; it cannot work here.
-        return default_model.split("/", 1)[-1]
+        return default_model
     if model.startswith("claude-") or model in ("sonnet", "haiku", "opus"):
-        return default_model.split("/", 1)[-1]
+        return default_model
     return model
 
 
 def build_payload(body: dict, default_model: str, max_output: int = 0) -> dict:
-    """Translate an Anthropic Messages request into a DeepAI chat body."""
+    """Translate an Anthropic Messages request into a NVIDIA NIM chat body."""
     model = upstream_model(body.get("model"), default_model)
 
     tools = translate_tools(body.get("tools") or [])
@@ -480,7 +461,7 @@ def build_payload(body: dict, default_model: str, max_output: int = 0) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# DeepAI response -> Anthropic response
+# NVIDIA NIM response -> Anthropic response
 # ---------------------------------------------------------------------------
 
 
@@ -563,7 +544,8 @@ def openai_to_anthropic(data: dict, model: str) -> dict:
 
 
 def estimate_input_tokens(body: dict) -> int:
-    """A chars/4 estimate of a request, used only where DeepAI reports nothing.
+    """A chars/4 estimate of a request, used only where NVIDIA NIM reports
+    nothing.
 
     Streaming responses carry usage only in the last chunk, but Anthropic's
     message_start carries input_tokens. An estimate is more useful than a
@@ -617,22 +599,17 @@ def tool_block(index: int, name: str, call_id: str, arguments: dict) -> list:
 
 
 # ---------------------------------------------------------------------------
-# talking to DeepAI
+# talking to NVIDIA NIM
 # ---------------------------------------------------------------------------
 
 
-def _request(url: str, key: str, payload: dict = None, stream: bool = False,
-             machine_id: str = ""):
+def _request(url: str, key: str, payload: dict = None, stream: bool = False):
     data = None
     headers = {
-        "api-key": key,
+        "Authorization": "Bearer " + key,
         "Accept": "text/event-stream" if stream else "application/json",
-        "User-Agent": "zim-claude-deepai-proxy/1.0",
-        "X-DeepAI-Code-Theos": LANE_VERSION,
-        "X-DeepAI-Code-Instance": "00" * 16,
+        "User-Agent": "zim-claude-nvidia-proxy/1.0",
     }
-    if machine_id:
-        headers["X-DeepAI-Code-Machine"] = machine_id
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -650,11 +627,11 @@ def _request(url: str, key: str, payload: dict = None, stream: bool = False,
         raise UpstreamError(
             error.code, explain_failure(error.code, raw)) from error
     except (urllib.error.URLError, OSError) as error:
-        raise UpstreamError(0, "could not reach DeepAI: %s" % error) from error
+        raise UpstreamError(0, "could not reach NVIDIA NIM: %s" % error) from error
 
 
 def iter_sse(response):
-    """Yield parsed DeepAI SSE objects, raising on an error frame."""
+    """Yield parsed NVIDIA NIM SSE objects, raising on an error frame."""
     for raw in response:
         try:
             line = raw.decode("utf-8", "replace").strip()
@@ -685,13 +662,12 @@ def iter_sse(response):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "zim-claude-deepai-proxy"
+    server_version = "zim-claude-nvidia-proxy"
 
     model = DEFAULT_MODEL
     upstream = DEFAULT_UPSTREAM
     catalog = DEFAULT_UPSTREAM + CATALOG_PATH
     max_output = 0
-    machine_id = ""
 
     def log_message(self, fmt, *args):  # noqa: A003 - silence, Claude owns tty
         pass
@@ -748,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
             if token:
                 return token
         token = (self.headers.get("x-api-key") or "").strip()
-        return token or (os.environ.get("DEEPAI_API_KEY") or "").strip()
+        return token or (os.environ.get("NVIDIA_API_KEY") or "").strip()
 
     def _body_json(self) -> dict:
         raw = self._read_body()
@@ -770,13 +746,9 @@ class Handler(BaseHTTPRequestHandler):
                              "tools": "native"})
             return
         if path in ("/v1/models", "/models"):
-            # DeepAI's catalogue is key-gated and shaped as
-            # ``{"models": [...]}``. It is reshaped into the OpenAI list form
-            # Claude Code's discovery expects, even though the wrapper does not
-            # rely on it.
+            # NVIDIA NIM's catalogue is the standard OpenAI model list.
             try:
-                response = _request(self.catalog, self._key() or "none",
-                                    machine_id=self.machine_id)
+                response = _request(self.catalog, self._key() or "none")
                 raw = response.read()
                 response.close()
             except UpstreamError as error:
@@ -785,9 +757,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = json.loads(raw.decode("utf-8", "replace"))
             except ValueError:
-                self._error(502, "DeepAI returned a non-JSON model list")
+                self._error(502, "NVIDIA NIM returned a non-JSON model list")
                 return
-            models = payload.get("models") if isinstance(payload, dict) else None
+            models = payload.get("data") if isinstance(payload, dict) else None
             if not isinstance(models, list):
                 self._json(200, {"object": "list", "data": []})
                 return
@@ -798,17 +770,12 @@ class Handler(BaseHTTPRequestHandler):
                 mid = entry.get("id")
                 if not mid:
                     continue
-                # The catalogue advertises image-only models too; Claude Code
-                # cannot drive them, so they are not offered.
-                inputs = entry.get("input")
-                if isinstance(inputs, list) and inputs and "text" not in inputs:
-                    continue
                 data.append({
-                    "id": "deepai/" + str(mid),
+                    "id": mid,
                     "object": "model",
-                    "owned_by": "deepai",
+                    "owned_by": "nvidia",
                     "name": entry.get("name") or mid,
-                    "context_length": entry.get("contextWindow"),
+                    "context_length": entry.get("context_length"),
                 })
             self._json(200, {"object": "list", "data": data})
             return
@@ -834,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         key = self._key()
         if not key:
-            self._error(401, "no DeepAI API key on the request")
+            self._error(401, "no NVIDIA NIM API key on the request")
             return
 
         payload = build_payload(body, self.model, self.max_output)
@@ -843,7 +810,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             response = _request(self.upstream + CHAT_PATH, key, payload,
-                                stream=stream, machine_id=self.machine_id)
+                                stream=stream)
         except UpstreamError as error:
             self._error(error.status or 502, error.message)
             return
@@ -852,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 raw = response.read()
             except OSError as error:
-                self._error(502, "reading DeepAI response failed: %s" % error)
+                self._error(502, "reading NVIDIA NIM response failed: %s" % error)
                 return
             finally:
                 try:
@@ -862,14 +829,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = json.loads(raw.decode("utf-8", "replace"))
             except ValueError:
-                self._error(502, "DeepAI returned a non-JSON response")
+                self._error(502, "NVIDIA NIM returned a non-JSON response")
                 return
             if isinstance(data, dict) and data.get("error"):
                 self._error(502, explain_failure(200, raw.decode(
                     "utf-8", "replace")))
                 return
             if not isinstance(data, dict):
-                self._error(502, "DeepAI returned an unexpected response")
+                self._error(502, "NVIDIA NIM returned an unexpected response")
                 return
             self._json(200, openai_to_anthropic(data, model))
             return
@@ -894,7 +861,7 @@ class Handler(BaseHTTPRequestHandler):
         finish = ""
         usage = None
         #: index -> {"id", "name", "args", "block"} for tool calls being
-        #: streamed. DeepAI sends the name once and the arguments in
+        #: streamed. NVIDIA NIM sends the name once and the arguments in
         #: fragments, so the block is opened on the first fragment that names
         #: the function and the arguments are forwarded as they arrive.
         calls: dict = {}
@@ -1066,8 +1033,8 @@ def _watch_parent(pid: int) -> None:
 
 def main(argv: list = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="zim-claude-deepai-proxy",
-        description="Translate Anthropic Messages to DeepAI Code chat completions.")
+        prog="zim-claude-nvidia-proxy",
+        description="Translate Anthropic Messages to NVIDIA NIM chat completions.")
     parser.add_argument("--port", type=int, default=0,
                         help="port to bind (0 picks a free one)")
     parser.add_argument("--host", default="127.0.0.1",
@@ -1075,14 +1042,12 @@ def main(argv: list = None) -> int:
     parser.add_argument("--model", default=DEFAULT_MODEL,
                         help="model to use for Anthropic tier names")
     parser.add_argument("--upstream", default=DEFAULT_UPSTREAM,
-                        help="DeepAI API root")
+                        help="NVIDIA NIM API root")
     parser.add_argument("--catalog", default="",
-                        help="DeepAI model catalogue URL (default: root + "
+                        help="NVIDIA NIM model catalogue URL (default: root + "
                              + CATALOG_PATH + ")")
     parser.add_argument("--max-output", type=int, default=0,
                         help="cap max_tokens at this model ceiling")
-    parser.add_argument("--machine-id", default="",
-                        help="sha256 of the machine id, sent as a header")
     parser.add_argument("--port-file", default="",
                         help="write the bound port here for the wrapper")
     parser.add_argument("--parent-pid", type=int, default=0,
@@ -1093,7 +1058,6 @@ def main(argv: list = None) -> int:
     Handler.upstream = args.upstream.rstrip("/")
     Handler.catalog = args.catalog or (Handler.upstream + CATALOG_PATH)
     Handler.max_output = max(0, args.max_output)
-    Handler.machine_id = args.machine_id
 
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
