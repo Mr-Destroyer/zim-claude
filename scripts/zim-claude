@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# zim-claude - run Claude Code against DeepAI Code.
+# zim-claude - run Claude Code against NVIDIA NIM.
 #
-# DeepAI Code (https://api.deepai.org) is an OpenAI-compatible inference
-# endpoint. Claude Code speaks only the Anthropic Messages API, so this wrapper
-# starts a small local translation proxy (zim-claude-deepai-proxy), points one
-# `claude` process at it, and tears it down when the session ends. No daemon is
-# installed system-wide and nothing is written to your shell profile.
+# NVIDIA NIM (https://integrate.api.nvidia.com/v1) is an OpenAI-compatible
+# inference endpoint. Claude Code speaks only the Anthropic Messages API, so
+# this wrapper starts a small local translation proxy (zim-claude-nvidia-proxy),
+# points one `claude` process at it, and tears it down when the session ends.
+# No daemon is installed system-wide and nothing is written to your shell
+# profile.
 #
-# DeepAI Code is a real OpenAI-compatible endpoint: it accepts native tool
+# NVIDIA NIM is a real OpenAI-compatible endpoint: it accepts native tool
 # calling, parallel tool calls, tool_choice, content arrays with images, and
 # SSE streaming. The proxy therefore translates natively - there is no prompt
-# emulation of the tool loop, which is what the previous CanTrust route needed.
+# emulation of the tool loop.
 #
 # Every argument is forwarded verbatim to `claude`. This script deliberately
 # parses NO options of its own: `zim-claude --help`, `zim-claude mcp list`,
@@ -21,24 +22,25 @@
 #
 # What a run does:
 #
-#   1. takes a DeepAI api_key from the environment, the state dir, or a prompt
-#   2. validates it with a real inference call (the catalogue route answers
-#      426 without the lane header, so it cannot be used as a probe)
-#   3. fetches the model catalogue from GET /deepai_code/models
-#   4. lets the user pick a model, showing each model's tier (free first)
-#   5. writes a session settings file so `/model` lists every DeepAI model
+#   1. takes a NVIDIA API key from the environment, the state dir, or a prompt
+#   2. validates it with a real inference call (the catalogue route cannot be
+#      used as a probe without a valid key)
+#   3. fetches the model catalogue from GET /v1/models
+#   4. lets the user pick a model, showing each model's context window
+#   5. writes a session settings file so `/model` lists every NVIDIA model
 #   6. starts the local translation proxy on a free loopback port
 #   7. exports ANTHROPIC_* for this process only, runs claude, stops the proxy
 #
 #   ZIM_CLAUDE_API_KEY            key to use; skips the prompt and the cache
-#                                 (DEEPAI_API_KEY is accepted too)
+#                                 (NVIDIA_API_KEY is accepted too)
 #   ZIM_CLAUDE_MODEL              model id to use; skips the picker
-#   ZIM_CLAUDE_BASE_URL           API root (default https://api.deepai.org)
-#   ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../deepai_code/models)
+#   ZIM_CLAUDE_BASE_URL           API root (default
+#                                 https://integrate.api.nvidia.com/v1)
+#   ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../v1/models)
 #   ZIM_CLAUDE_BIN                claude binary (default: `claude` on PATH)
 #   ZIM_CLAUDE_STATE_DIR          key cache, last pick and the settings file
 #   ZIM_CLAUDE_NO_UPDATE=1        never auto-update
-#   ZIM_CLAUDE_NO_PICKER=1        do not add DeepAI models to `/model`
+#   ZIM_CLAUDE_NO_PICKER=1        do not add NVIDIA models to `/model`
 #   ZIM_CLAUDE_FREE_ONLY=1        only offer models on the free tier
 #   ZIM_CLAUDE_PROXY_URL          use an existing translation proxy instead of
 #                                 starting the bundled one
