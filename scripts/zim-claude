@@ -202,8 +202,8 @@ esac
 ask_key() {
   open_tty || return 1
   printf '\n' >&2
-  info "DeepAI Code api_key - sign in to the DeepAI Code app once, or paste a key"
-  info "from ~/.deepai-code/userdata/secrets/deepai-account.bin"
+  info "NVIDIA NIM api_key - get one from https://build.nvidia.com, or paste a key"
+  info "you already have from the NVIDIA API catalog"
   printf '  paste it here (input is hidden): ' >&2
   local typed=""
   IFS= read -r -s typed <&3 || typed=""
@@ -224,7 +224,7 @@ remember_key() {
   chmod 600 -- "$KEY_FILE" 2>/dev/null || true
 }
 
-# --- talking to DeepAI -------------------------------------------------------
+# --- talking to NVIDIA NIM ---------------------------------------------------
 
 HTTP_CODE=""
 HTTP_BODY=""
@@ -233,21 +233,17 @@ HTTP_BODY=""
 #: from HTTP_BODY because the picker reads it after the key probe has run.
 CATALOG_BODY=""
 
-# The headers the DeepAI Code app sends. Every request carries them: the lane
-# version is what keeps the endpoint from answering 426.
-deepai_headers() {
+# The headers NVIDIA NIM expects. Every request carries the bearer key.
+nvidia_headers() {
   printf '%s\n' \
-    "api-key: $API_KEY" \
-    "X-DeepAI-Code-Theos: $LANE_VERSION" \
-    "X-DeepAI-Code-Instance: 00000000000000000000000000000000"
-  [[ -n "$MACHINE_ID" ]] && printf '%s\n' "X-DeepAI-Code-Machine: $MACHINE_ID"
+    "Authorization: Bearer $API_KEY"
   return 0
 }
 
 api_get() {
   local out
   local -a hdrs=()
-  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(deepai_headers)
+  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(nvidia_headers)
   # -sS would print curl's own error to stderr; capture the body and status and
   # report both ourselves so the message names the host that failed.
   out="$(curl -sS --max-time 20 \
@@ -260,12 +256,12 @@ api_get() {
   [[ "$HTTP_CODE" =~ ^[0-9]{3}$ ]] || HTTP_CODE=000
 }
 
-# The catalogue lives on the bare host, not under the API root, and needs the
-# key. A failure here is not fatal: the picker falls back to the default model.
+# The catalogue lives under the API root at /v1/models and needs the key.
+# A failure here is not fatal: the picker falls back to the default model.
 fetch_catalog() {
   local out
   local -a hdrs=()
-  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(deepai_headers)
+  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(nvidia_headers)
   out="$(curl -sS --max-time 20 \
            "${hdrs[@]}" \
            -H 'Accept: application/json' \
@@ -560,14 +556,14 @@ probe_key() {
   local upstream="${model#deepai/}"
   local out code body
   local -a hdrs=()
-  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(deepai_headers)
+  while IFS= read -r line; do hdrs+=(-H "$line"); done < <(nvidia_headers)
   out="$(curl -sS --max-time 60 \
            "${hdrs[@]}" \
            -H 'Content-Type: application/json' \
            -H 'Accept: application/json' \
            -w $'\n%{http_code}' \
-           -X POST "$BASE_URL/deepai_code/chat/completions" \
-           -d "{\"model\":\"$upstream\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" \
+           -X POST "$BASE_URL/chat/completions" \
+           -d "{\"model\":\"$model\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" \
            2>/dev/null)" || out=$'\n000'
   code="${out##*$'\n'}"
   body="${out%$'\n'*}"
