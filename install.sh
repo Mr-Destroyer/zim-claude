@@ -783,8 +783,8 @@ check_prereqs
 
 say "installing files"
 install_file "$SRC_DIR/scripts/zim-claude"       "$BIN_DIR/zim-claude"       755
-install_file "$SRC_DIR/scripts/zim-claude-deepai-proxy" \
-             "$BIN_DIR/zim-claude-deepai-proxy" 755
+install_file "$SRC_DIR/scripts/zim-claude-nvidia-proxy" \
+             "$BIN_DIR/zim-claude-nvidia-proxy" 755
 install_file "$SRC_DIR/scripts/zim-claude-update.sh" "$BIN_DIR/zim-claude-update.sh" 755
 install_config_yaml
 # A missing key is not fatal to the install: the files are in place, the user
@@ -806,14 +806,14 @@ say "model configuration: $CONFIG_FILE"
 say "credential profile:  $ENV_FILE"
 
 printf '\n'
-say "zim-claude routes to DeepAI Code (https://api.deepai.org)."
-say "  Run zim-claude and it will ask for a DeepAI api_key once, then save it"
-say "  to $STATE_DIR/deepai.key (mode 600). Sign in to the DeepAI Code app once,"
-say "  or paste the key it saved at"
-say "  ~/.deepai-code/userdata/secrets/deepai-account.bin."
-say "  A local proxy translates Anthropic Messages to DeepAI's OpenAI-compatible"
+say "zim-claude routes to NVIDIA NIM (https://integrate.api.nvidia.com/v1)."
+say "  Run zim-claude and it will ask for a NVIDIA API key once, then save it"
+say "  to $STATE_DIR/nvidia.key (mode 600). Get a key from"
+say "  https://build.nvidia.com, or paste one you already have from the NVIDIA"
+say "  API catalog."
+say "  A local proxy translates Anthropic Messages to NVIDIA NIM's OpenAI-compatible"
 say "  API. It starts per session, listens on loopback only, and needs python3."
-say "  DeepAI has native tool calling, so the proxy translates tools directly -"
+say "  NVIDIA NIM has native tool calling, so the proxy translates tools directly -"
 say "  no prompt emulation, and parallel calls and tool_choice work."
 say "  The LiteLLM proxy above is optional and unrelated: it stays installed for"
 say "  other harnesses on this machine."
