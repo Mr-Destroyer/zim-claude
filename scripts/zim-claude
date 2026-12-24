@@ -13,6 +13,11 @@
 # SSE streaming. The proxy therefore translates natively - there is no prompt
 # emulation of the tool loop.
 #
+# NVIDIA NIM is a real OpenAI-compatible endpoint: it accepts native tool
+# calling, parallel tool calls, tool_choice, content arrays with images, and
+# SSE streaming. The proxy therefore translates natively - there is no prompt
+# emulation of the tool loop.
+#
 # Every argument is forwarded verbatim to `claude`. This script deliberately
 # parses NO options of its own: `zim-claude --help`, `zim-claude mcp list`,
 # `zim-claude -p "..."` and every other Claude Code flag/subcommand must reach
