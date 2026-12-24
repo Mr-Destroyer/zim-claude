@@ -560,11 +560,11 @@ check_prereqs() {
     command -v "$t" >/dev/null 2>&1 || { err "required tool missing: $t"; PREREQ_FAILED=1; }
   done
 
-  # python3 is load-bearing for the DeepAI route, not just for the optional
-  # LiteLLM proxy: Claude Code speaks Anthropic Messages and DeepAI speaks OpenAI
-  # Chat Completions, so the per-session translation proxy is Python.
+  # python3 is load-bearing for the NVIDIA route, not just for the optional
+  # LiteLLM proxy: Claude Code speaks Anthropic Messages and NVIDIA NIM speaks
+  # OpenAI Chat Completions, so the per-session translation proxy is Python.
   if ! command -v python3 >/dev/null 2>&1; then
-    err "python3 is required for the DeepAI translation proxy, and it is not on PATH."
+    err "python3 is required for the NVIDIA NIM translation proxy, and it is not on PATH."
     case "$(pkg_manager)" in
       apt)    warn "    sudo apt install python3" ;;
       pacman) warn "    sudo pacman -S python" ;;
@@ -573,7 +573,7 @@ check_prereqs() {
     esac
     PREREQ_FAILED=1
   elif ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
-    err "python3 is too old for the DeepAI translation proxy (need 3.8+): $(python3 --version 2>&1)"
+    err "python3 is too old for the NVIDIA NIM translation proxy (need 3.8+): $(python3 --version 2>&1)"
     PREREQ_FAILED=1
   else
     say "found python3: $(command -v python3)"
