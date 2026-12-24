@@ -59,27 +59,20 @@ while [[ -L "$_zc_src" ]]; do
 done
 _self_dir="$(cd -P -- "$(dirname -- "$_zc_src")" && pwd)"
 
-# The API root. DeepAI appends /deepai_code/chat/completions for inference. The
-# catalogue is NOT under it: it lives at /deepai_code/models on the bare host,
-# and it is key-gated, so it is fetched with the key.
-BASE_URL="${ZIM_CLAUDE_BASE_URL:-https://api.deepai.org}"
+# The API root. NVIDIA NIM is OpenAI-compatible under /v1: chat lives at
+# /v1/chat/completions and the catalogue at /v1/models, both under this root.
+BASE_URL="${ZIM_CLAUDE_BASE_URL:-https://integrate.api.nvidia.com/v1}"
 BASE_URL="${BASE_URL%/}"
-CATALOG_URL="${ZIM_CLAUDE_CATALOG_URL:-https://api.deepai.org/deepai_code/models}"
+CATALOG_URL="${ZIM_CLAUDE_CATALOG_URL:-https://integrate.api.nvidia.com/v1/models}"
 STATE_DIR="${ZIM_CLAUDE_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/zim-claude}"
 LAST_MODEL_FILE="$STATE_DIR/last-model"
-KEY_FILE="$STATE_DIR/deepai.key"
+KEY_FILE="$STATE_DIR/nvidia.key"
 SETTINGS_FILE="$STATE_DIR/claude-settings.json"
 
-# The model a fresh install starts on: free tier, 320k context, and the one
-# that followed the native tool protocol most reliably in testing. DeepAI marks
-# each model "free" (theosPerRequest == "0") or paid (spends Theos per call), so
-# the picker prints the tier and the Theos cost instead of calling the whole
-# catalogue free.
-DEFAULT_MODEL="deepai/glm-5.3-flash"
-
-# The lane/build version the DeepAI Code app sends. The endpoint answers 426
-# lane_version_unsupported when it is missing or stale.
-LANE_VERSION="7"
+# The model a fresh install starts on: Nemotron 3.5 Lightning 30B, free tier
+# on NVIDIA NIM, and the one that followed the native tool protocol most
+# reliably in testing.
+DEFAULT_MODEL="nvidia/nemotron-3.5-lightning-30b-a3b"
 
 CLAUDE_BIN="${ZIM_CLAUDE_BIN:-$(command -v claude 2>/dev/null || true)}"
 
