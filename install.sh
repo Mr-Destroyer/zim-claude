@@ -301,7 +301,7 @@ install_config_yaml() {
 # scripted install. Nothing is read from this checkout any more: Token Juice's
 # unlimited quota ended, so config/token is deliberately not loaded (the file
 # stays — it is public by design), and a missing key is NOT an error. The
-# wrapper routes to DeepAI and asks for its own key on first run.
+# wrapper routes to NVIDIA NIM and asks for its own key on first run.
 #
 # One thing is repaired, with a backup: a profile aimed at the local proxy whose
 # base URL names a port that rejects its own token. That is a real machine —
@@ -371,16 +371,16 @@ install_config_env() {
 
   if [[ -z "$token" ]]; then
     # No credential anywhere. Not an error any more: the proxy is optional and
-    # zim-claude asks for its own DeepAI key on first run. Anyone who wants the
-    # proxy route can export ZIM_CLAUDE_TOKEN=tj_… and re-run. Returning 0 matters —
+    # zim-claude asks for its own NVIDIA key on first run. Anyone who wants the
+    # proxy route can export ZIM_CLAUDE_TOKEN and re-run. Returning 0 matters —
     # the background auto-updater installs with stdin closed, so a failure here
     # would abort every upgrade on a machine without a profile.
     if (( DRY_RUN )); then
-      printf '    would skip the credential profile (Token Juice is down)\n'
+      printf '    would skip the credential profile (no NVIDIA key available)\n'
       return 0
     fi
-    say "no Token Juice key in $ENV_FILE or ZIM_CLAUDE_TOKEN — skipping the profile"
-    say "  (the proxy profile is optional; zim-claude itself routes to DeepAI)"
+    say "no NVIDIA key in $ENV_FILE or ZIM_CLAUDE_TOKEN — skipping the profile"
+    say "  (the proxy profile is optional; zim-claude itself routes to NVIDIA NIM)"
     return 0
   fi
 
