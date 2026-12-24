@@ -11,7 +11,7 @@
   described under "the model picker inside Claude Code" below, and it is
   skipped entirely if you pass your own.
 
-  NVIDIA NIM (https://api.nvidia.org) speaks the OpenAI Chat Completions API.
+  NVIDIA NIM (https://integrate.api.nvidia.com/v1) speaks the OpenAI Chat Completions API.
   Claude Code speaks the Anthropic Messages API, so this wrapper starts the
   bundled Python translation proxy (zim-claude-nvidia-proxy), points Claude
   Code at it for this session, and stops it when claude exits.
@@ -24,7 +24,7 @@
     1. takes a NVIDIA api_key from the environment, the state dir, or a prompt
     2. validates it with a real inference call (the catalogue route 426s
        without the lane header, so it cannot be used as a probe)
-    3. fetches the key-gated catalogue from GET /nvidia_code/models
+    3. fetches the key-gated catalogue from GET /v1/models
     4. lets the user pick a model, showing each model's tier and Theos cost
     5. writes a session settings file so /model lists every NVIDIA model
     6. starts the translation proxy on a free loopback port
@@ -33,8 +33,8 @@
     ZIM_CLAUDE_API_KEY            key to use; skips the prompt and the cache
                                   (NVIDIA_API_KEY is accepted too)
     ZIM_CLAUDE_MODEL              model id to use; skips the picker
-    ZIM_CLAUDE_BASE_URL           API root (default https://api.nvidia.org)
-    ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../nvidia_code/models)
+    ZIM_CLAUDE_BASE_URL           API root (default https://integrate.api.nvidia.com/v1)
+    ZIM_CLAUDE_CATALOG_URL        catalogue URL (default .../v1/models)
     ZIM_CLAUDE_BIN                claude executable  (default: claude on PATH)
     ZIM_CLAUDE_STATE_DIR          key cache, last pick and the settings file
     ZIM_CLAUDE_NO_UPDATE=1        never auto-update
@@ -62,15 +62,15 @@ Set-StrictMode -Version 2.0
 # --- configurable ------------------------------------------------------------
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# NVIDIA's API root. The chat route is /nvidia_code/chat/completions. The
-# catalogue is NOT under it: it lives at /nvidia_code/models on the bare host,
+# NVIDIA's API root. The chat route is /v1/chat/completions. The
+# catalogue is NOT under it: it lives at /v1/models on the bare host,
 # and it is key-gated.
 if ($env:ZIM_CLAUDE_BASE_URL) { $BaseUrl = $env:ZIM_CLAUDE_BASE_URL }
-else { $BaseUrl = 'https://api.nvidia.org' }
+else { $BaseUrl = 'https://integrate.api.nvidia.com/v1' }
 $BaseUrl = $BaseUrl.TrimEnd('/')
 
 if ($env:ZIM_CLAUDE_CATALOG_URL) { $CatalogUrl = $env:ZIM_CLAUDE_CATALOG_URL }
-else { $CatalogUrl = 'https://api.nvidia.org/nvidia_code/models' }
+else { $CatalogUrl = 'https://integrate.api.nvidia.com/v1/models' }
 
 if ($env:ZIM_CLAUDE_STATE_DIR) { $StateDir = $env:ZIM_CLAUDE_STATE_DIR }
 else { $StateDir = Join-Path $env:USERPROFILE '.local\share\zim-claude' }
@@ -242,7 +242,7 @@ if ($env:ZIM_CLAUDE_BASE_URL -and
      $env:ZIM_CLAUDE_BASE_URL -like '*tokenharbor*' -or
      $env:ZIM_CLAUDE_BASE_URL -like '*numes*')) {
   Write-Die "ZIM_CLAUDE_BASE_URL names a provider this package no longer routes to.
-       Clear ZIM_CLAUDE_BASE_URL to use NVIDIA (https://api.nvidia.org)."
+       Clear ZIM_CLAUDE_BASE_URL to use NVIDIA (https://integrate.api.nvidia.com/v1)."
 }
 
 # --- talking to NVIDIA -------------------------------------------------------
@@ -392,16 +392,14 @@ function Get-Models {
 $prevBaseUrl = [Environment]::GetEnvironmentVariable('ANTHROPIC_BASE_URL', 'Process')
 $attempt = 0
 
-# NVIDIA has no usable credential probe: the catalogue route answers 426
-# lane_version_unsupported without the lane header, and 401 auth_required with
-# a bad key. The only honest test is a real inference call: one token, on the
-# default free model. The prefix is stripped on the wire.
+# NVIDIA has no usable credential probe: the catalogue route answers 401
+# without a valid key. The only honest test is a real inference call: one token,
+# on the default free model. The nvidia/ id is passed through as-is.
 function Test-ApiKey {
   param([string]$Model)
   $upstream = $Model
-  if ($upstream -like 'nvidia/*') { $upstream = $upstream.Substring(7) }
   $body = '{"model":"' + $upstream + '","stream":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":1}'
-  Invoke-Api -Path '/nvidia_code/chat/completions' -Method 'POST' -Body $body
+  Invoke-Api -Path '/v1/chat/completions' -Method 'POST' -Body $body
 }
 
 while ($true) {
@@ -463,7 +461,7 @@ while ($true) {
        somewhere else."
   }
 
-  Write-Die "$BaseUrl/nvidia_code/chat/completions answered HTTP $($script:HttpCode).
+  Write-Die "$BaseUrl/v1/chat/completions answered HTTP $($script:HttpCode).
        $($script:HttpBody)"
 }
 

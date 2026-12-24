@@ -855,7 +855,7 @@ if ($script:PrereqFailed) {
 Write-Ok "done. Try:  zim-claude --version"
 
 Write-Host ''
-Write-Say "zim-claude routes to NVIDIA NIM (https://api.nvidia.org)."
+Write-Say "zim-claude routes to NVIDIA NIM (https://integrate.api.nvidia.com/v1)."
 Write-Say "  Run zim-claude and it will ask for a NVIDIA api_key once, then save it"
 Write-Say "  to $StateDir\nvidia.key (mode 600). Sign in to the NVIDIA NIM app once,"
 Write-Say "  or paste the key it saved at"
