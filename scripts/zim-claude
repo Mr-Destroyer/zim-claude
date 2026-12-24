@@ -274,7 +274,7 @@ fetch_catalog() {
   return 0
 }
 
-# `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>theos` per model.
+# `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>credits` per model.
 #
 # NVIDIA NIM's catalogue is the standard OpenAI list: {"data": [...]} where
 # each entry carries an id (already namespaced, e.g. nvidia/nemotron-...), a
@@ -316,18 +316,18 @@ for entry in data:
     # NVIDIA NIM does not mark free vs paid in the catalogue; treat everything
     # as free unless the user restricts with ZIM_CLAUDE_FREE_ONLY.
     tier = "free"
-    theos = ""
+    credits = ""
     if free_only:
         # Without a tier signal, offer everything when free-only is not set,
         # and nothing when it is (we cannot tell which are free).
         continue
     # Free tier first, then by id so the order is stable.
     rank = 0
-    rows.append((rank, model, name, ctx, max_out, tier, theos))
+    rows.append((rank, model, name, ctx, max_out, tier, credits))
 
 rows.sort(key=lambda row: (row[0], row[1]))
-for _, model, name, ctx, max_out, tier, theos in rows:
-    print("\t".join((model, name, ctx, max_out, tier, theos)))
+for _, model, name, ctx, max_out, tier, credits in rows:
+    print("\t".join((model, name, ctx, max_out, tier, credits)))
 ' 2>/dev/null || true
 }
 
@@ -335,14 +335,14 @@ for _, model, name, ctx, max_out, tier, theos in rows:
 # model is not in the list (a pinned id the catalogue no longer carries).
 model_field() {
   local wanted="$1" field="$2" line
-  local id name ctx max_out tier theos
-  while IFS=$'\t' read -r id name ctx max_out tier theos; do
+  local id name ctx max_out tier credits
+  while IFS=$'\t' read -r id name ctx max_out tier credits; do
     [[ "$id" == "$wanted" ]] || continue
     case "$field" in
       ctx)     printf '%s' "$ctx" ;;
       max_out) printf '%s' "$max_out" ;;
       tier)    printf '%s' "$tier" ;;
-      theos)   printf '%s' "$theos" ;;
+      credits)   printf '%s' "$credits" ;;
     esac
     return 0
   done <<<"$ALL_MODELS"
@@ -357,7 +357,7 @@ ALL_MODELS=""
 # NVIDIA NIM does not mark free vs paid in the catalogue, so the tier column
 # always reads "free". The user is choosing between models, not price tiers.
 price_label() {
-  local tier="$1" theos="$2"
+  local tier="$1" credits="$2"
   printf 'free'
 }
 
@@ -373,14 +373,14 @@ ctx_label() {
 
 choose_model() {
   local -a ids=() labels=() prices=() ctxs=()
-  local line id label ctx max_out tier theos
+  local line id label ctx max_out tier credits
   local free_count=0
 
-  while IFS=$'\t' read -r id label ctx max_out tier theos; do
+  while IFS=$'\t' read -r id label ctx max_out tier credits; do
     [[ -n "$id" ]] || continue
     ids+=("$id")
     labels+=("${label:-$id}")
-    prices+=("$(price_label "$tier" "$theos")")
+    prices+=("$(price_label "$tier" "$credits")")
     ctxs+=("$(ctx_label "$ctx")")
     if [[ "$tier" == "free" ]]; then
       free_count=$((free_count + 1))
@@ -506,9 +506,9 @@ write_settings_file() {
   SETTINGS_WRITTEN=0
   [[ "${ZIM_CLAUDE_NO_PICKER:-0}" == "1" ]] && return 0
 
-  local line id label ctx max_out tier theos first=1
+  local line id label ctx max_out tier credits first=1
   local body=""
-  while IFS=$'\t' read -r id label ctx max_out tier theos; do
+  while IFS=$'\t' read -r id label ctx max_out tier credits; do
     [[ -n "$id" ]] || continue
     [[ -n "$label" ]] || label="$id"
     (( first )) || body+=","$'\n'
