@@ -1084,10 +1084,6 @@ def main(argv: list = None) -> int:
     # hand. Nothing else ever writes to stdout.
     print("PORT=%d" % port, flush=True)
 
-    if args.parent_pid > 0:
-        threading.Thread(target=_watch_parent, args=(args.parent_pid,),
-                         daemon=True).start()
-
     def terminate(signum, frame):
         raise SystemExit(0)
 
