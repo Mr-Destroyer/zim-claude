@@ -544,7 +544,7 @@ attempt=0
 # what this does: one token, on the default model.
 probe_key() {
   local model="${1:-$DEFAULT_MODEL}"
-  local upstream="${model#deepai/}"
+  local upstream="$model"
   local out code body
   local -a hdrs=()
   while IFS= read -r line; do hdrs+=(-H "$line"); done < <(nvidia_headers)
