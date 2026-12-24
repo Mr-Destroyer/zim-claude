@@ -13,11 +13,6 @@
 # SSE streaming. The proxy therefore translates natively - there is no prompt
 # emulation of the tool loop.
 #
-# NVIDIA NIM is a real OpenAI-compatible endpoint: it accepts native tool
-# calling, parallel tool calls, tool_choice, content arrays with images, and
-# SSE streaming. The proxy therefore translates natively - there is no prompt
-# emulation of the tool loop.
-#
 # Every argument is forwarded verbatim to `claude`. This script deliberately
 # parses NO options of its own: `zim-claude --help`, `zim-claude mcp list`,
 # `zim-claude -p "..."` and every other Claude Code flag/subcommand must reach
@@ -145,20 +140,6 @@ sanitize() {
   printf '%s' "$1" | tr -d ' \t\r\n'
 }
 
-# --- the machine id ----------------------------------------------------------
-machine_id() {
-  local raw=""
-  if [[ -r /etc/machine-id ]]; then
-    raw="$(tr -d ' \t\r\n' </etc/machine-id 2>/dev/null || true)"
-  elif [[ -r /var/lib/dbus/machine-id ]]; then
-    raw="$(tr -d ' \t\r\n' </var/lib/dbus/machine-id 2>/dev/null || true)"
-  fi
-  [[ -n "$raw" ]] || return 0
-  printf '%s' "$raw" | tr 'A-Z' 'a-z' | sha256sum 2>/dev/null | cut -d' ' -f1
-}
-
-MACHINE_ID="$(machine_id || true)"
-
 # --- the API key -------------------------------------------------------------
 
 API_KEY="${ZIM_CLAUDE_API_KEY:-${NVIDIA_API_KEY:-}}"
@@ -194,6 +175,7 @@ case "$API_KEY" in
        Save an NVIDIA API key with /nvidia-api-setup." ;;
   nvapi-*)
     ;;
+
 esac
 
 # The same rule for the API root: pointing zim-claude at a provider this
@@ -279,7 +261,7 @@ fetch_catalog() {
   return 0
 }
 
-# `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>credits` per model.
+# `id<TAB>name<TAB>context<TAB>max_output<TAB>tier<TAB>theos` per model.
 #
 # NVIDIA NIM's catalogue is the standard OpenAI list: {"data": [...]} where
 # each entry carries an id (already namespaced, e.g. nvidia/nemotron-...), a
@@ -321,18 +303,18 @@ for entry in data:
     # NVIDIA NIM does not mark free vs paid in the catalogue; treat everything
     # as free unless the user restricts with ZIM_CLAUDE_FREE_ONLY.
     tier = "free"
-    credits = ""
+    theos = ""
     if free_only:
         # Without a tier signal, offer everything when free-only is not set,
         # and nothing when it is (we cannot tell which are free).
         continue
     # Free tier first, then by id so the order is stable.
     rank = 0
-    rows.append((rank, model, name, ctx, max_out, tier, credits))
+    rows.append((rank, model, name, ctx, max_out, tier, theos))
 
 rows.sort(key=lambda row: (row[0], row[1]))
-for _, model, name, ctx, max_out, tier, credits in rows:
-    print("\t".join((model, name, ctx, max_out, tier, credits)))
+for _, model, name, ctx, max_out, tier, theos in rows:
+    print("\t".join((model, name, ctx, max_out, tier, theos)))
 ' 2>/dev/null || true
 }
 
@@ -340,14 +322,14 @@ for _, model, name, ctx, max_out, tier, credits in rows:
 # model is not in the list (a pinned id the catalogue no longer carries).
 model_field() {
   local wanted="$1" field="$2" line
-  local id name ctx max_out tier credits
-  while IFS=$'\t' read -r id name ctx max_out tier credits; do
+  local id name ctx max_out tier theos
+  while IFS=$'\t' read -r id name ctx max_out tier theos; do
     [[ "$id" == "$wanted" ]] || continue
     case "$field" in
       ctx)     printf '%s' "$ctx" ;;
       max_out) printf '%s' "$max_out" ;;
       tier)    printf '%s' "$tier" ;;
-      credits)   printf '%s' "$credits" ;;
+      theos)   printf '%s' "$theos" ;;
     esac
     return 0
   done <<<"$ALL_MODELS"
@@ -362,7 +344,7 @@ ALL_MODELS=""
 # NVIDIA NIM does not mark free vs paid in the catalogue, so the tier column
 # always reads "free". The user is choosing between models, not price tiers.
 price_label() {
-  local tier="$1" credits="$2"
+  local tier="$1" theos="$2"
   printf 'free'
 }
 
@@ -378,14 +360,14 @@ ctx_label() {
 
 choose_model() {
   local -a ids=() labels=() prices=() ctxs=()
-  local line id label ctx max_out tier credits
+  local line id label ctx max_out tier theos
   local free_count=0
 
-  while IFS=$'\t' read -r id label ctx max_out tier credits; do
+  while IFS=$'\t' read -r id label ctx max_out tier theos; do
     [[ -n "$id" ]] || continue
     ids+=("$id")
     labels+=("${label:-$id}")
-    prices+=("$(price_label "$tier" "$credits")")
+    prices+=("$(price_label "$tier" "$theos")")
     ctxs+=("$(ctx_label "$ctx")")
     if [[ "$tier" == "free" ]]; then
       free_count=$((free_count + 1))
@@ -511,9 +493,9 @@ write_settings_file() {
   SETTINGS_WRITTEN=0
   [[ "${ZIM_CLAUDE_NO_PICKER:-0}" == "1" ]] && return 0
 
-  local line id label ctx max_out tier credits first=1
+  local line id label ctx max_out tier theos first=1
   local body=""
-  while IFS=$'\t' read -r id label ctx max_out tier credits; do
+  while IFS=$'\t' read -r id label ctx max_out tier theos; do
     [[ -n "$id" ]] || continue
     [[ -n "$label" ]] || label="$id"
     (( first )) || body+=","$'\n'
@@ -549,7 +531,6 @@ attempt=0
 # what this does: one token, on the default model.
 probe_key() {
   local model="${1:-$DEFAULT_MODEL}"
-  local upstream="$model"
   local out code body
   local -a hdrs=()
   while IFS= read -r line; do hdrs+=(-H "$line"); done < <(nvidia_headers)
@@ -640,8 +621,8 @@ ALL_MODELS="$(parse_models || true)"
 
 if [[ -z "$ALL_MODELS" ]]; then
   if [[ "${ZIM_CLAUDE_FREE_ONLY:-0}" == "1" ]]; then
-    die "no free text models are listed in the catalogue.
-       Unset ZIM_CLAUDE_FREE_ONLY to see the paid models."
+    die "no models are listed in the catalogue.
+       Unset ZIM_CLAUDE_FREE_ONLY to see the models."
   fi
   warn "the catalogue listed no usable text models; using $DEFAULT_MODEL."
   ALL_MODELS="$(printf '%s\t%s\t%s\t%s\t%s\t%s' \
@@ -763,7 +744,7 @@ start_proxy
 # Report the override rather than silently changing provider.
 if [[ -n "$_prev_base_url" && "$_prev_base_url" != "$PROXY_BASE" ]]; then
   case "$_prev_base_url" in
-    *tokenjuice*|*tokenharbor*|*coarena*|*cantrust*|*localhost:4*|*127.0.0.1:4*)
+    *tokenjuice*|*tokenharbor*|*coarena*|*cantrust*|*localhost:4*|*127.0.0.1:4*|*deepai*)
       warn "ignoring inherited ANTHROPIC_BASE_URL=$_prev_base_url" ;;
     *)
       warn "overriding inherited ANTHROPIC_BASE_URL=$_prev_base_url -> $PROXY_BASE" ;;
@@ -814,10 +795,10 @@ fi
 
 # --- the context window ------------------------------------------------------
 #
-# Claude Code has no catalogue entry for a NVIDIA id, so it assumes a 1M-token
-# window. Some catalogue models are smaller. Left alone, auto-compact would wait
-# for 1M tokens of history and the request would fail on length long before
-# that - the session dies instead of compacting.
+# Claude Code has no catalogue entry for a NVIDIA NIM id, so it assumes a
+# 1M-token window. Some catalogue models are smaller. Left alone, auto-compact
+# would wait for 1M tokens of history and the request would fail on length
+# before that - the session dies instead of compacting.
 #
 # CLAUDE_CODE_AUTO_COMPACT_WINDOW is the lever that actually moves the window
 # Claude Code plans against (CLAUDE_CODE_MAX_CONTEXT_TOKENS only silences the
@@ -825,10 +806,8 @@ fi
 # catalog's own context_length, so it follows the model rather than being
 # hardcoded here.
 _ctx="$(model_field "$MODEL" ctx)"
-if [[ -n "$_ctx" ]]; then
+if [[ -n "$_ctx" && "$_ctx" =~ ^[0-9]+$ ]]; then
   # Claude Code caps the window it accepts at 1,000,000 and warns above it.
-  # NVIDIA NIM advertises up to 1,048,576 for some models; clamping keeps the
-  # session quiet and leaves only the last 48k unused.
   if (( _ctx > 1000000 )); then
     _ctx=1000000
   fi
