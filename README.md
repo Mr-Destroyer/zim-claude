@@ -11,13 +11,13 @@
 
 ### `claude` — but the bill says `0 theos`.
 
-**Claude Code's entire agent loop, running on DeepAI Code's free tier.**
+**Claude Code's entire agent loop, running on NVIDIA NIM's free tier.**
 Same binary. Same flags. Same subcommands. Same TUI. Same tool loop.
 Different endpoint, different invoice.
 
 <p>
 <a href="#0x06--install"><img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-2f81f7?style=flat-square" alt="Platform"></a>
-<a href="#0x03--the-catalogue"><img src="https://img.shields.io/badge/DeepAI%20Code-32%20models%20%C2%B7%2011%20free-00c853?style=flat-square" alt="32 models, 11 free"></a>
+<a href="#0x03--the-catalogue"><img src="https://img.shields.io/badge/NVIDIA%20Code-32%20models%20%C2%B7%2011%20free-00c853?style=flat-square" alt="32 models, 11 free"></a>
 <a href="#0x02--the-protocol-bridge"><img src="https://img.shields.io/badge/tool%20loop-native%20tool__calls-6f42c1?style=flat-square" alt="Native tool calling"></a>
 <a href="#0x03--the-catalogue"><img src="https://img.shields.io/badge/cost-0%20theos%20per%20call-00c853?style=flat-square" alt="Free"></a>
 <a href="#0x01--architecture"><img src="https://img.shields.io/badge/proxy-stdlib--only%20Python-d29922?style=flat-square" alt="Stdlib-only Python proxy"></a>
@@ -37,11 +37,11 @@ Different endpoint, different invoice.
 > zim-claude
 > ```
 >
-> That is the whole thing. It finds the DeepAI key the DeepAI Code app already
+> That is the whole thing. It finds the NVIDIA key the NVIDIA NIM app already
 > saved, starts a 1,100-line stdlib-only Python proxy on loopback, points one
 > `claude` process at it, and hands you the normal Claude Code TUI. When you
 > exit, the proxy dies. Nothing global is touched. **No prompt emulation, no
-> fence parser, no splitter** — DeepAI speaks native `tool_calls`, so the agent
+> fence parser, no splitter** — NVIDIA speaks native `tool_calls`, so the agent
 > loop is real.
 
 ---
@@ -53,8 +53,8 @@ exactly one wire protocol: the **Anthropic Messages API** (`POST /v1/messages`,
 SSE out). It reads `ANTHROPIC_BASE_URL` and will happily talk to anything that
 answers that protocol correctly.
 
-DeepAI Code is not Anthropic. It is an **OpenAI Chat Completions** endpoint at
-`https://api.deepai.org/deepai_code/chat/completions`, and it has **no**
+NVIDIA NIM is not Anthropic. It is an **OpenAI Chat Completions** endpoint at
+`https://api.nvidia.org/nvidia_code/chat/completions`, and it has **no**
 `/v1/messages` route at all. Point `ANTHROPIC_BASE_URL` at it and every single
 turn 404s.
 
@@ -70,12 +70,12 @@ Completions — including the part everyone else gets wrong, the **tool loop**.
    │   (unmodified)                              (1 file)      Chat        │
    │                                                                       │
    │   The client never learns it is not talking to Anthropic.             │
-   │   The upstream never learns it is not talking to the DeepAI app.      │
+   │   The upstream never learns it is not talking to the NVIDIA app.      │
    │                                                                       │
    └───────────────────────────────────────────────────────────────────────┘
 ```
 
-The reason this is not a hack in the pejorative sense: **DeepAI Code is a real
+The reason this is not a hack in the pejorative sense: **NVIDIA NIM is a real
 OpenAI-compatible endpoint with real native tool calling.** The previous route
 this package used (CanTrust) had *no* tool calling — it stripped `tool_calls`
 from responses while still reporting `finish_reason: "tool_calls"`, and rejected
@@ -84,7 +84,7 @@ prompt: tool schemas rendered into the system prompt, the model asked to answer
 with a fenced `tool_call` block, and a streaming splitter holding back backticks
 so a fence never leaked to the client. It worked. It was also a house of cards.
 
-DeepAI does none of that. `tools` is honoured. `tool_choice` is honoured in all
+NVIDIA does none of that. `tools` is honoured. `tool_choice` is honoured in all
 three forms. Parallel calls work. `role: "tool"` is accepted. So the adapter
 translates **structurally** and gets out of the way.
 
@@ -101,15 +101,15 @@ translates **structurally** and gets out of the way.
             │   resolves key, fetches catalogue, picks model,
             │   writes /model settings, starts proxy, exports ANTHROPIC_*
             │
-            ├── zim-claude-deepai-proxy  ← python3, ~1143 lines, stdlib only
+            ├── zim-claude-nvidia-proxy  ← python3, ~1143 lines, stdlib only
             │      binds 127.0.0.1:<random>
             │      dies when the wrapper dies (--parent-pid)
             │
             └── claude                   ← the real Claude Code binary
                    ANTHROPIC_BASE_URL=http://127.0.0.1:<port>
-                   ANTHROPIC_AUTH_TOKEN=<deepai key>
+                   ANTHROPIC_AUTH_TOKEN=<nvidia key>
                    ANTHROPIC_API_KEY=""     ← load-bearing, see 0x0B
-                   ANTHROPIC_MODEL=deepai/glm-5.3-flash
+                   ANTHROPIC_MODEL=nvidia/glm-5.3-flash
                    CLAUDE_CODE_AUTO_COMPACT_WINDOW=<from catalogue>
 ```
 
@@ -129,20 +129,20 @@ is completely untouched.
                │                                                │
                ▼                                                ▼
    ┌──────────────────────────────┐                 ┌──────────────────────────────┐
-   │ zim-claude-deepai-proxy      │                 │ claude   (unmodified)        │
+   │ zim-claude-nvidia-proxy      │                 │ claude   (unmodified)        │
    │ 127.0.0.1:<random port>      │                 │ ANTHROPIC_BASE_URL=          │
    │ stdlib-only Python           │                 │   http://127.0.0.1:<port>    │
    │ dies with the wrapper        │◀────────────────┤ ANTHROPIC_MODEL=             │
-   │                              │  Anthropic      │   deepai/glm-5.3-flash       │
+   │                              │  Anthropic      │   nvidia/glm-5.3-flash       │
    │                              │  Messages       │ ANTHROPIC_API_KEY=""         │
    └───────────┬──────────────────┘                 └──────────────────────────────┘
                │
                ▼ OpenAI Chat Completions
    ┌───────────────────────────────────────────────────────────────────────────────┐
-   │ api.deepai.org                                                                │
-   │ POST /deepai_code/chat/completions                                            │
-   │ api-key  ·  X-DeepAI-Code-Theos: 7  ·  X-DeepAI-Code-Instance: 000...0        │
-   │ X-DeepAI-Code-Machine: sha256(machine id)                                     │
+   │ api.nvidia.org                                                                │
+   │ POST /nvidia_code/chat/completions                                            │
+   │ api-key  ·  X-NVIDIA-Code-Theos: 7  ·  X-NVIDIA-Code-Instance: 000...0        │
+   │ X-NVIDIA-Code-Machine: sha256(machine id)                                     │
    │ 32 text models  ·  11 free  ·  native tool_calls  ·  SSE streaming            │
    └───────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -150,7 +150,7 @@ is completely untouched.
 ### The request lifecycle, as a sequence
 
 ```
-  claude                        zim-claude                    proxy                       api.deepai.org
+  claude                        zim-claude                    proxy                       api.nvidia.org
   ┼                             ┼                             ┼                           ┼
   │                             │                             │                           │
   │                             ├─────────────────────────────▶                           │
@@ -173,10 +173,10 @@ is completely untouched.
   │                             │                             │   tool_use -> tool_calls  │
   │                             │                             │   tool_result -> tool     │
   │                             │                             │   stream: true (always)   │
-  │                             │                             │   strip deepai/ prefix    │
+  │                             │                             │   strip nvidia/ prefix    │
   │                             │                             │                           │
   │                             │                             ├───────────────────────────▶
-  │                             │                             │ POST /deepai_code/chat/...│
+  │                             │                             │ POST /nvidia_code/chat/...│
   │                             │                             │                           │
   │                             │                             ◀───────────────────────────┤
   │                             │                             │ SSE delta.content         │
@@ -206,12 +206,12 @@ is completely untouched.
 | File | Role | Lines | Deps |
 |---|---|---:|---|
 | `scripts/zim-claude` | the wrapper: key, catalogue, picker, proxy lifecycle, hand-off | ~888 | bash, curl, base64 |
-| `scripts/zim-claude-deepai-proxy` | the translation layer: Anthropic ⇄ OpenAI, native tools, SSE | ~1143 | **python3 stdlib only** |
+| `scripts/zim-claude-nvidia-proxy` | the translation layer: Anthropic ⇄ OpenAI, native tools, SSE | ~1143 | **python3 stdlib only** |
 | `scripts/zim-claude-update.sh` | background self-updater | ~175 | git |
 
 > **Why stdlib-only matters.** `litellm[proxy]` requires `rich<14.0`; `textual`
 > 8.x requires `rich>=14.2`. An environment holding both cannot resolve at all.
-> The DeepAI proxy never joins that venv, so it can never be broken by it.
+> The NVIDIA proxy never joins that venv, so it can never be broken by it.
 
 ---
 
@@ -221,7 +221,7 @@ is completely untouched.
 
 Every row below is a real transformation the proxy performs, in both directions.
 
-| Anthropic (Claude Code sends) | OpenAI (DeepAI receives) | Notes |
+| Anthropic (Claude Code sends) | OpenAI (NVIDIA receives) | Notes |
 |---|---|---|
 | `system: "…"` or `system: [{type:"text"}]` | `messages[0] = {role:"system"}` | flattened to a string |
 | `messages[].content: "…"` | `content: "…"` | passthrough |
@@ -238,12 +238,12 @@ Every row below is a real transformation the proxy performs, in both directions.
 | `temperature`, `top_p` | same | |
 | `stop_sequences` | `stop` | |
 | `stream: true` | `stream: true` | **always set explicitly** |
-| `model: "deepai/glm-5.3-flash"` | `model: "glm-5.3-flash"` | prefix stripped |
+| `model: "nvidia/glm-5.3-flash"` | `model: "glm-5.3-flash"` | prefix stripped |
 | `model: "claude-sonnet-4-5"` (invented) | session model | tier names remapped |
 
 And back:
 
-| OpenAI (DeepAI returns) | Anthropic (Claude Code receives) |
+| OpenAI (NVIDIA returns) | Anthropic (Claude Code receives) |
 |---|---|
 | `delta.content` | `content_block_delta` / `text_delta` |
 | `delta.tool_calls[].function.arguments` | `content_block_start(tool_use)` + `input_json_delta` |
@@ -257,7 +257,7 @@ And back:
 ### The tool loop, side by side
 
 ```
-  Anthropic (Claude Code)                    OpenAI (DeepAI)
+  Anthropic (Claude Code)                    OpenAI (NVIDIA)
   ─────────────────────────────────────────────────────────────────────
   {"type":"tool_use",                        {"role":"assistant",
    "id":"toolu_1",                     ──▶    "content":null,
@@ -295,7 +295,7 @@ Tested 2026-12-11 against **every free model** in the catalogue:
 ### What changed, versus the old route
 
 ```
-  capability                        CanTrust (old)      DeepAI (now)
+  capability                        CanTrust (old)      NVIDIA (now)
   ─────────────────────────────────────────────────────────────────────
   tools array                       ✗ rejected          ✓ honoured
   tool_choice                       ✗ ignored           ✓ all 3 forms
@@ -317,7 +317,7 @@ Tested 2026-12-11 against **every free model** in the catalogue:
 **① `stream` defaults to `true`.**
 
 A request that omits it gets an **SSE body even when the client asked for one
-JSON object**. This is exactly the kind of thing that produces a "DeepAI
+JSON object**. This is exactly the kind of thing that produces a "NVIDIA
 returned a non-JSON response" error on a non-streaming turn. Every request the
 proxy sends sets `stream` explicitly, and the fake upstream in the test suite
 enforces the same rule so a regression fails in CI instead of in front of a user.
@@ -325,25 +325,25 @@ enforces the same rule so a regression fails in CI instead of in front of a user
 **② The model id is prefixed on the harness side, bare on the wire.**
 
 ```
-  harness says:   deepai/glm-5.3-flash
+  harness says:   nvidia/glm-5.3-flash
   upstream wants: glm-5.3-flash
                   └──────────────┘  prefix stripped in upstream_model()
 ```
 
 Anthropic tier names Claude Code invents for background calls
 (`claude-sonnet-4-5`, `sonnet`, `haiku`) are mapped to the session's model,
-because DeepAI has no such ids and would 400.
+because NVIDIA has no such ids and would 400.
 
-### The headers the DeepAI Code app sends
+### The headers the NVIDIA NIM app sends
 
 Every request carries the same lane headers the desktop app does. The endpoint
 answers **`426 lane_version_unsupported`** when they are missing or stale.
 
 ```
-  api-key:                  <your deepai key>
-  X-DeepAI-Code-Theos:      7                    ← lane/build version
-  X-DeepAI-Code-Instance:   00000000000000000000000000000000
-  X-DeepAI-Code-Machine:    sha256(machine id)   ← Linux: /etc/machine-id
+  api-key:                  <your nvidia key>
+  X-NVIDIA-Code-Theos:      7                    ← lane/build version
+  X-NVIDIA-Code-Instance:   00000000000000000000000000000000
+  X-NVIDIA-Code-Machine:    sha256(machine id)   ← Linux: /etc/machine-id
                                                  ← Windows: registry MachineGuid
 ```
 
@@ -351,14 +351,14 @@ answers **`426 lane_version_unsupported`** when they are missing or stale.
 
 ## 0x03 — The catalogue
 
-[DeepAI Code](https://api.deepai.org) is the desktop app's inference backend,
+[NVIDIA NIM](https://api.nvidia.org) is the desktop app's inference backend,
 and its models are reachable directly. The catalogue currently lists **32 text
 models, 11 of them free** (`theosPerRequest == "0"` — zero Theos per call,
 unmetered).
 
 ```
   ┌──────────────────────────────────────────────────────────────────────┐
-  │  GET https://api.deepai.org/deepai_code/models                       │
+  │  GET https://api.nvidia.org/nvidia_code/models                       │
   │                                                                      │
   │  key-gated  ·  not public  ·  not under /v1  ·  {"models": [...]}    │
   │                                                                      │
@@ -374,17 +374,17 @@ advertises **image-only models**, which Claude Code cannot drive.
 
 | Model id | Name | Context | Max output |
 |---|---|---:|---:|
-| `deepai/glm-5.3-flash` | GLM 5.3 Flash | 320k | 131k |
-| `deepai/deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1017 | 320k | 131k |
-| `deepai/qwen-3.8-flash` | Qwen 3.8 Flash | 320k | 128k |
-| `deepai/minimax-m3.1-flash` | MiniMax M3.1 Flash | 320k | 131k |
-| `deepai/muse-ember` | Muse Ember 1.1 | **1.0M** | 131k |
-| `deepai/gpt-6-luna` | GPT-6 Luna | 320k | 128k |
-| `deepai/claude-haiku-5-5` | Claude Haiku 5.5 | 95k | 64k |
-| `deepai/mimo-2.6-flash` | MiMo 2.6 Flash | 320k | 131k |
-| `deepai/inkling-2-mini` | Inkling 2 Mini | 320k | 131k |
-| `deepai/glyph-cluster` | Glyph Cluster | 256k | 131k |
-| `deepai/deepai-cyber` | DeepAI Cyber | 320k | 131k |
+| `nvidia/glm-5.3-flash` | GLM 5.3 Flash | 320k | 131k |
+| `nvidia/deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1017 | 320k | 131k |
+| `nvidia/qwen-3.8-flash` | Qwen 3.8 Flash | 320k | 128k |
+| `nvidia/minimax-m3.1-flash` | MiniMax M3.1 Flash | 320k | 131k |
+| `nvidia/muse-ember` | Muse Ember 1.1 | **1.0M** | 131k |
+| `nvidia/gpt-6-luna` | GPT-6 Luna | 320k | 128k |
+| `nvidia/claude-haiku-5-5` | Claude Haiku 5.5 | 95k | 64k |
+| `nvidia/mimo-2.6-flash` | MiMo 2.6 Flash | 320k | 131k |
+| `nvidia/inkling-2-mini` | Inkling 2 Mini | 320k | 131k |
+| `nvidia/glyph-cluster` | Glyph Cluster | 256k | 131k |
+| `nvidia/nvidia-cyber` | NVIDIA Cyber | 320k | 131k |
 
 ### The paid tier — 21 models, 1–40 theos
 
@@ -393,27 +393,27 @@ shows the cost, so you always know what you are choosing.
 
 | Model id | Name | Theos/call | Context | Max output |
 |---|---|---:|---:|---:|
-| `deepai/mimo-2.6-pro` | MiMo 2.6 Pro | 1 | 320k | 131k |
-| `deepai/minimax-m3` | MiniMax M3 | 2 | 320k | 131k |
-| `deepai/deepseek-v4.1-flash-fast` | DeepSeek V4.1 Flash 1017 Fast | 2 | 320k | 131k |
-| `deepai/ergo-1.0` | Ergo 1.0 | 2 | 320k | 131k |
-| `deepai/glm-5.3` | GLM 5.3 | 3 | 320k | 131k |
-| `deepai/kimi-k3` | Kimi K3 | 3 | 320k | 131k |
-| `deepai/kimi-k3.1-pro` | Kimi K3.1 Pro | 3 | 320k | 131k |
-| `deepai/minimax-m4` | MiniMax M4 | 3 | 320k | 131k |
-| `deepai/step-5` | Step 5 | 3 | 320k | 64k |
-| `deepai/glm-5.4` | GLM 5.4 | 4 | 320k | 128k |
-| `deepai/muse-spark-1.3` | Muse Spark 1.3 | 6 | 320k | 131k |
-| `deepai/gemini-4-hydrogen` | Gemini 4 Hydrogen | 8 | 320k | 131k |
-| `deepai/gpt-6.2-sol` | GPT-6.2 Sol | 10 | 320k | 128k |
-| `deepai/gemini-4-carbon` | Gemini 4 Carbon | 10 | 320k | 131k |
-| `deepai/claude-sonnet-5-5` | Claude Sonnet 5.5 | 10 | 320k | 64k |
-| `deepai/gemini-4-neon` | Gemini 4 Neon | 12 | 320k | 131k |
-| `deepai/claude-opus-5-5` | Claude Opus 5.5 | 15 | 320k | 64k |
-| `deepai/muse-wonder` | Muse Wonder | 15 | 320k | 131k |
-| `deepai/qwen-3.8-max-prime` | Qwen 3.8 Max Prime | 15 | 320k | 131k |
-| `deepai/claude-fable-5-2` | Claude Fable 5.2 | 20 | 320k | 64k |
-| `deepai/gpt-6.2-astra` | GPT-6.2 Astra | 40 | 320k | 128k |
+| `nvidia/mimo-2.6-pro` | MiMo 2.6 Pro | 1 | 320k | 131k |
+| `nvidia/minimax-m3` | MiniMax M3 | 2 | 320k | 131k |
+| `nvidia/deepseek-v4.1-flash-fast` | DeepSeek V4.1 Flash 1017 Fast | 2 | 320k | 131k |
+| `nvidia/ergo-1.0` | Ergo 1.0 | 2 | 320k | 131k |
+| `nvidia/glm-5.3` | GLM 5.3 | 3 | 320k | 131k |
+| `nvidia/kimi-k3` | Kimi K3 | 3 | 320k | 131k |
+| `nvidia/kimi-k3.1-pro` | Kimi K3.1 Pro | 3 | 320k | 131k |
+| `nvidia/minimax-m4` | MiniMax M4 | 3 | 320k | 131k |
+| `nvidia/step-5` | Step 5 | 3 | 320k | 64k |
+| `nvidia/glm-5.4` | GLM 5.4 | 4 | 320k | 128k |
+| `nvidia/muse-spark-1.3` | Muse Spark 1.3 | 6 | 320k | 131k |
+| `nvidia/gemini-4-hydrogen` | Gemini 4 Hydrogen | 8 | 320k | 131k |
+| `nvidia/gpt-6.2-sol` | GPT-6.2 Sol | 10 | 320k | 128k |
+| `nvidia/gemini-4-carbon` | Gemini 4 Carbon | 10 | 320k | 131k |
+| `nvidia/claude-sonnet-5-5` | Claude Sonnet 5.5 | 10 | 320k | 64k |
+| `nvidia/gemini-4-neon` | Gemini 4 Neon | 12 | 320k | 131k |
+| `nvidia/claude-opus-5-5` | Claude Opus 5.5 | 15 | 320k | 64k |
+| `nvidia/muse-wonder` | Muse Wonder | 15 | 320k | 131k |
+| `nvidia/qwen-3.8-max-prime` | Qwen 3.8 Max Prime | 15 | 320k | 131k |
+| `nvidia/claude-fable-5-2` | Claude Fable 5.2 | 20 | 320k | 64k |
+| `nvidia/gpt-6.2-astra` | GPT-6.2 Astra | 40 | 320k | 128k |
 
 ### Chart: Theos per call
 
@@ -461,7 +461,7 @@ shows the cost, so you always know what you are choosing.
   320k  ▏█████████▏                            glm-5.3-flash · deepseek-v4.1-flash
                                                qwen-3.8-flash · minimax-m3.1-flash
                                                gpt-6-luna · mimo-2.6-flash
-                                               inkling-2-mini · deepai-cyber
+                                               inkling-2-mini · nvidia-cyber
   256k  ▏███████▏                              glyph-cluster
    95k  ▏██▏                                   claude-haiku-5-5
   ─────────────────────────────────────────────────────────────────────────
@@ -510,11 +510,11 @@ shows the cost, so you always know what you are choosing.
 
 ### Get a key
 
-There is **no signup page**. The key is the one the **DeepAI Code app** saves
+There is **no signup page**. The key is the one the **NVIDIA NIM app** saves
 after you sign in once:
 
 ```
-  ~/.deepai-code/userdata/secrets/deepai-account.bin
+  ~/.nvidia-code/userdata/secrets/nvidia-account.bin
   └── JSON with an "apiKey" field
 ```
 
@@ -525,8 +525,8 @@ If you want to supply it yourself:
 
 | Method | How | Cached? |
 |---|---|---|
-| 1 | paste it at the first prompt | ✅ `~/.local/share/zim-claude/deepai.key` (mode 600) |
-| 2 | `export DEEPAI_API_KEY=…` in your shell profile | ❌ never written to disk |
+| 1 | paste it at the first prompt | ✅ `~/.local/share/zim-claude/nvidia.key` (mode 600) |
+| 2 | `export NVIDIA_API_KEY=…` in your shell profile | ❌ never written to disk |
 | 3 | `export ZIM_CLAUDE_API_KEY=…` | ❌ never written to disk |
 
 The key is asked for **once**. After that every run reads the cached copy.
@@ -535,19 +535,19 @@ The key is asked for **once**. After that every run reads the cached copy.
 
 ## 0x04 — Anatomy of a run
 
-Seven steps, in order. Each one exists because of a specific thing DeepAI does
+Seven steps, in order. Each one exists because of a specific thing NVIDIA does
 differently from Anthropic, and each is worth knowing when something goes wrong.
 
 ```
   ┌───────────────────────────────────────────────────────────────────────┐
   │  1. resolve the key                                                   │
-  │     env → state dir → DeepAI Code app's saved secret → prompt         │
+  │     env → state dir → NVIDIA NIM app's saved secret → prompt         │
   ├───────────────────────────────────────────────────────────────────────┤
   │  2. probe it with a real inference call                               │
-  │     POST /deepai_code/chat/completions   max_tokens: 1                │
+  │     POST /nvidia_code/chat/completions   max_tokens: 1                │
   ├───────────────────────────────────────────────────────────────────────┤
   │  3. fetch the catalogue                                               │
-  │     GET /deepai_code/models   (key-gated)                             │
+  │     GET /nvidia_code/models   (key-gated)                             │
   ├───────────────────────────────────────────────────────────────────────┤
   │  4. pick a model                                                      │
   │     free first, then by Theos cost, then by id                        │
@@ -563,9 +563,9 @@ differently from Anthropic, and each is worth knowing when something goes wrong.
   └───────────────────────────────────────────────────────────────────────┘
 ```
 
-**① The API root is `https://api.deepai.org`.**
+**① The API root is `https://api.nvidia.org`.**
 
-Chat lives at `/deepai_code/chat/completions`. There is **no** Anthropic
+Chat lives at `/nvidia_code/chat/completions`. There is **no** Anthropic
 Messages route. That is why the wrapper starts the translation proxy rather
 than exporting the upstream URL directly.
 
@@ -589,7 +589,7 @@ That also makes the failure modes precise:
 
 **③ The catalogue is fetched from the bare host, with the key.**
 
-`GET https://api.deepai.org/deepai_code/models` is **key-gated** — it is not
+`GET https://api.nvidia.org/nvidia_code/models` is **key-gated** — it is not
 public, and it is not under `/v1`, which is why the wrapper carries a separate
 `ZIM_CLAUDE_CATALOG_URL`. The response is a `{"models": [...]}` object, and each
 entry carries its own `theosPerRequest`, `contextWindow`, `maxTokens` and `input`
@@ -603,7 +603,7 @@ start.
 
 The picker shows the model id, display name, tier/Theos cost and context length,
 and defaults to last session's model when the catalogue still lists it. A fresh
-install starts on `deepai/glm-5.3-flash`. `ZIM_CLAUDE_MODEL` skips the picker
+install starts on `nvidia/glm-5.3-flash`. `ZIM_CLAUDE_MODEL` skips the picker
 entirely, which is what a script wants. A one-item catalogue is taken directly
 rather than shown as a menu.
 
@@ -612,14 +612,14 @@ rather than shown as a menu.
     │                                                                    │
     │   $ zim-claude                                                     │
     │                                                                    │
-    │   ▸ 32 text models on api.deepai.org — 11 free                     │
+    │   ▸ 32 text models on api.nvidia.org — 11 free                     │
     │                                                                    │
-    │     1) deepai/claude-haiku-5-5       Claude Haiku 5.5   free   95k │
-    │     2) deepai/deepai-cyber           DeepAI Cyber       free  320k │
-    │     3) deepai/deepseek-v4.1-flash    DeepSeek V4.1 …    free  320k │
-    │     4) deepai/glm-5.3-flash          GLM 5.3 Flash      free  320k │
+    │     1) nvidia/claude-haiku-5-5       Claude Haiku 5.5   free   95k │
+    │     2) nvidia/nvidia-cyber           NVIDIA Cyber       free  320k │
+    │     3) nvidia/deepseek-v4.1-flash    DeepSeek V4.1 …    free  320k │
+    │     4) nvidia/glm-5.3-flash          GLM 5.3 Flash      free  320k │
     │     …                                                              │
-    │    32) deepai/gpt-6.2-astra          GPT-6.2 Astra      40 theos   │
+    │    32) nvidia/gpt-6.2-astra          GPT-6.2 Astra      40 theos   │
     │                                                                    │
     │   select 1-32 [4]: █                                               │
     │                                                                    │
@@ -628,14 +628,14 @@ rather than shown as a menu.
 
 **⑤ A session settings file puts every model in `/model`.**
 
-Claude Code's built-in `/model` list knows nothing about DeepAI's ids. The
+Claude Code's built-in `/model` list knows nothing about NVIDIA's ids. The
 wrapper writes a `modelPicker` file and passes it with `--settings`, so `/model`
 lists **every text model in the catalogue** under its real name, for that
 session only.
 
 **⑥ The local proxy starts on a free loopback port.**
 
-It is [`scripts/zim-claude-deepai-proxy`](scripts/zim-claude-deepai-proxy), a
+It is [`scripts/zim-claude-nvidia-proxy`](scripts/zim-claude-nvidia-proxy), a
 stdlib-only Python program. It translates system prompts, user/assistant turns,
 `tool_use` / `tool_result` blocks, tool schemas, `tool_choice`, images,
 `max_tokens`, sampling parameters and streaming SSE. The wrapper reads the port
@@ -655,10 +655,10 @@ the port file is removed.
 This is the least obvious part of the integration, and getting it wrong is
 **silent until a long session dies**.
 
-Claude Code ships a catalog of the models it knows. Every DeepAI id — including
-`deepai/claude-sonnet-5-5`, which is *not* the id Claude Code knows — is **not in
+Claude Code ships a catalog of the models it knows. Every NVIDIA id — including
+`nvidia/claude-sonnet-5-5`, which is *not* the id Claude Code knows — is **not in
 that catalog**. For an unknown model Claude Code does not refuse to run; it
-guesses, and its guess is a **1M-token window**. Some DeepAI models are **95k**.
+guesses, and its guess is a **1M-token window**. Some NVIDIA models are **95k**.
 
 ```
   ┌────────────────────────┐            ┌────────────────────────┐
@@ -678,7 +678,7 @@ guesses, and its guess is a **1M-token window**. Some DeepAI models are **95k**.
 On top of that, every run printed a warning:
 
 ```
-Claude Code doesn't recognize the model "deepai/glm-5.3-flash", so it assumes a
+Claude Code doesn't recognize the model "nvidia/glm-5.3-flash", so it assumes a
 context window of 1m tokens.
 ```
 
@@ -703,7 +703,7 @@ So the wrapper does **both**:
   │  and the session gets:                                                 │
   │      CLAUDE_CODE_AUTO_COMPACT_WINDOW = <catalogue contextWindow>       │
   │      └── the model's OWN number, not a hardcoded constant              │
-  │          -> if DeepAI changes a window, the wrapper follows it         │
+  │          -> if NVIDIA changes a window, the wrapper follows it         │
   │          -> clamped to 1,000,000 (Claude Code's ceiling)               │
   └────────────────────────────────────────────────────────────────────────┘
 ```
@@ -721,26 +721,26 @@ The result is a session that is quiet and correctly bounded:
 ```
 $ zim-claude -p "/context"
 ## Context Usage
-**Model:** deepai/glm-5.3-flash
+**Model:** nvidia/glm-5.3-flash
 **Tokens:** 20.5k / 320k (6%)
 ```
 
 ### The default model
 
-A fresh install starts on **GLM 5.3 Flash** (`deepai/glm-5.3-flash`) — free,
+A fresh install starts on **GLM 5.3 Flash** (`nvidia/glm-5.3-flash`) — free,
 320k context, and the model that followed the native tool protocol most reliably
-in testing. For heavier agentic work, `/model` to `deepai/claude-sonnet-5-5` or
-`deepai/claude-opus-5-5`, which spend Theos per call.
+in testing. For heavier agentic work, `/model` to `nvidia/claude-sonnet-5-5` or
+`nvidia/claude-opus-5-5`, which spend Theos per call.
 
 ### Switching models with `/model`
 
 `/model` inside Claude Code lists Claude Code's built-in lineup, which knows
-nothing about DeepAI's ids. `zim-claude` fixes that by writing a `modelPicker`
+nothing about NVIDIA's ids. `zim-claude` fixes that by writing a `modelPicker`
 settings file and passing it with `--settings`:
 
 ```
 /model
-  → Claude Haiku 5.5, DeepAI Cyber, DeepSeek V4.1 Flash 1017, GLM 5.3 Flash,
+  → Claude Haiku 5.5, NVIDIA Cyber, DeepSeek V4.1 Flash 1017, GLM 5.3 Flash,
     Glyph Cluster, GPT-6 Luna, Inkling 2 Mini, MiMo 2.6 Flash, MiniMax M3.1 Flash,
     Muse Ember 1.1, Qwen 3.8 Flash, MiMo 2.6 Pro, … GPT-6.2 Astra
 ```
@@ -749,10 +749,10 @@ Four details worth knowing:
 
 | Detail | Behaviour |
 |---|---|
-| **Nothing is written to `~/.claude/settings.json`** | these models only exist while routed through DeepAI, so a plain `claude` in another terminal must not inherit them. The file lives at `~/.local/share/zim-claude/claude-settings.json` |
+| **Nothing is written to `~/.claude/settings.json`** | these models only exist while routed through NVIDIA, so a plain `claude` in another terminal must not inherit them. The file lives at `~/.local/share/zim-claude/claude-settings.json` |
 | **Your own `--settings` wins** | if you pass one, the wrapper steps aside and says so |
 | **`ZIM_CLAUDE_NO_PICKER=1`** | turns the whole thing off — including on a machine that has already run once and left a settings file behind |
-| **The proxy honours the id** | a `/model` pick containing `/` (every DeepAI id) is sent upstream with the prefix stripped; Anthropic tier names are mapped to the session's model |
+| **The proxy honours the id** | a `/model` pick containing `/` (every NVIDIA id) is sent upstream with the prefix stripped; Anthropic tier names are mapped to the session's model |
 
 Claude Code's own gateway discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`)
 is **not** used, deliberately: it keeps only ids containing `claude` or
@@ -761,7 +761,7 @@ is **not** used, deliberately: it keeps only ids containing `claude` or
 ### Keys from other providers are refused
 
 A key from a provider this package no longer routes to cannot work, and sending
-it to DeepAI would read as "your key is broken". The wrapper names the real
+it to NVIDIA would read as "your key is broken". The wrapper names the real
 reason instead:
 
 | Situation | What happens |
@@ -773,7 +773,7 @@ reason instead:
 | `ZIM_CLAUDE_API_KEY` holds an `sk-ant-…` key | refused — that is an Anthropic key |
 | `ZIM_CLAUDE_BASE_URL` names any of them | refused, with the reason |
 | No key anywhere, terminal available | prompts once, then caches it |
-| No key anywhere, no terminal | exits 2 and names `DEEPAI_API_KEY` |
+| No key anywhere, no terminal | exits 2 and names `NVIDIA_API_KEY` |
 
 The old shared Token Juice key still sits in `config/token`, kept as a marker so
 nobody goes looking for it — but **nothing loads it any more**: not the
@@ -784,7 +784,7 @@ loader comes back.
 
 `install.sh` still installs the LiteLLM proxy and its `~/tokenjuice/` config,
 because other harnesses on the machine may use it. `zim-claude` itself does not
-touch it: the DeepAI route goes through the bundled Python proxy, and the
+touch it: the NVIDIA route goes through the bundled Python proxy, and the
 wrapper never reads `~/tokenjuice/`.
 
 ---
@@ -810,7 +810,7 @@ win-install.bat</code></pre>
 
 That's it. Open a new terminal and run `zim-claude`.
 
-The installer does **not** ask for a DeepAI key — it installs the command and the
+The installer does **not** ask for a NVIDIA key — it installs the command and the
 translation proxy, records the checkout for auto-update, and leaves
 `~/tokenjuice/` exactly as it found it. Run `zim-claude` and it asks for a key
 once, then caches it (see [0x03](#0x03--the-catalogue)).
@@ -826,9 +826,9 @@ ZIM_CLAUDE_TOKEN=tj_… ./install.sh
 
 | Installer | Platform | What it sets up | Run it with |
 |---|---|---|---|
-| `install.sh` | Linux · macOS · WSL | the `zim-claude` command (DeepAI) + the optional CLI proxy | `./install.sh` |
-| `windows\win-install.bat` | Windows | `zim-claude` (DeepAI), plus the optional CLI proxy *and* the `:4002` desktop gateway | `win-install.bat` |
-| `claude-desktop-integration/install.sh` | Linux · macOS | the `:4002` gateway only (Token Juice, not DeepAI) | `cd claude-desktop-integration && ./install.sh` |
+| `install.sh` | Linux · macOS · WSL | the `zim-claude` command (NVIDIA) + the optional CLI proxy | `./install.sh` |
+| `windows\win-install.bat` | Windows | `zim-claude` (NVIDIA), plus the optional CLI proxy *and* the `:4002` desktop gateway | `win-install.bat` |
+| `claude-desktop-integration/install.sh` | Linux · macOS | the `:4002` gateway only (Token Juice, not NVIDIA) | `cd claude-desktop-integration && ./install.sh` |
 
 You normally only need the first one for your platform. The third exists for
 people who want the Claude Desktop gateway without the CLI side.
@@ -848,11 +848,11 @@ offers to install anything missing. **Nothing is installed without you answering
 | Tool | If missing |
 |---|---|
 | `bash`, `curl`, `base64` | required — the installer reports and exits |
-| `python3` 3.8+ | required for the DeepAI translation proxy — the installer reports the platform's install command |
+| `python3` 3.8+ | required for the NVIDIA translation proxy — the installer reports the platform's install command |
 | Claude Code (`claude`) | offers `curl -fsSL https://claude.ai/install.sh \| bash` |
 | `litellm` | offers to build a private virtualenv containing it |
 
-**Python is part of the DeepAI route, not an optional extra.** Claude Code itself
+**Python is part of the NVIDIA route, not an optional extra.** Claude Code itself
 does not need Python; the translation proxy does. On a machine without Python the
 CLI cannot complete a turn, so the installer treats a missing `python3` as a
 failed prerequisite rather than a note. Windows requires Python 3.10+ (the
@@ -872,7 +872,7 @@ if it detects sudo, so running it under sudo would guarantee failure.
 <details>
 <summary><b>If <code>python3</code> has no <code>pip</code> or no <code>venv</code></b></summary>
 
-Neither is needed for the DeepAI proxy: it is stdlib-only, so the interpreter
+Neither is needed for the NVIDIA proxy: it is stdlib-only, so the interpreter
 alone is enough. The LiteLLM proxy still needs a venv, and `python3 -m venv`
 bootstraps its own `pip` from `ensurepip`, so a Python with no system pip still
 builds it — this is the default on Arch, where `python` ships without pip. The
@@ -914,16 +914,16 @@ directory to `PATH`.)
 | Path | Purpose |
 |---|---|
 | `~/.local/bin/zim-claude` | the command |
-| `~/.local/bin/zim-claude-deepai-proxy` | the per-session Anthropic ↔ OpenAI translation proxy, with native tools |
+| `~/.local/bin/zim-claude-nvidia-proxy` | the per-session Anthropic ↔ OpenAI translation proxy, with native tools |
 | `~/.local/bin/zim-claude-update.sh` | background self-updater (also runnable by hand) |
 | `~/.local/bin/start-litellm.sh` | optional proxy manager: `start`/`stop`/`restart`/`status`/`logs` |
 | `~/tokenjuice/source` | the optional LiteLLM proxy's env profile — Token Juice key + base URL + model (mode 600); only written when you pass `ZIM_CLAUDE_TOKEN` |
 | `~/tokenjuice/litellm-config.yaml` | LiteLLM proxy config: which model name maps to which upstream |
 | `~/.local/share/zim-claude/venv/` | the optional proxy's private virtualenv (litellm + uvloop) |
-| `~/.local/share/zim-claude/deepai.key` | your DeepAI key, cached after the first prompt (mode 600) |
+| `~/.local/share/zim-claude/nvidia.key` | your NVIDIA key, cached after the first prompt (mode 600) |
 | `~/.local/share/zim-claude/claude-settings.json` | the `modelPicker` file that puts the whole catalogue in `/model` (mode 600) |
 | `~/.local/share/zim-claude/last-model` | the model you picked last time — the picker's default |
-| `~/.local/share/zim-claude/deepai-proxy.log` | what the translation proxy said (rotated at 256 KB) |
+| `~/.local/share/zim-claude/nvidia-proxy.log` | what the translation proxy said (rotated at 256 KB) |
 | `~/.local/share/zim-claude/update.conf` | which checkout and branch the updater tracks |
 | `~/.local/share/zim-claude/update.log` | what the updater did, last few hundred KB |
 | `~/.local/share/zim-claude/` | install state + backups (mode 700) |
@@ -981,7 +981,7 @@ question.
 `--uninstall` removes the files it installed, but **only if you haven't edited
 them**, and never touches `~/tokenjuice/` — neither the profile nor the model
 config. It removes the proxy virtualenv too — but only one this installer built; a
-venv you made yourself is left in place. Your cached DeepAI key and `/model`
+venv you made yourself is left in place. Your cached NVIDIA key and `/model`
 settings are yours and stay put.
 
 **The credential never comes from the repo.** `~/tokenjuice/` is shared with other
@@ -1078,18 +1078,18 @@ there.
 Windows gets its own installer under `windows/`. It is **native** — no WSL, no Git
 Bash, no Node, and no Administrator rights.
 
-`zim-claude` routes to DeepAI here too. The same Python translation proxy is
-installed beside the wrapper (`zim-claude-deepai-proxy`), so **Python 3.10+ is
+`zim-claude` routes to NVIDIA here too. The same Python translation proxy is
+installed beside the wrapper (`zim-claude-nvidia-proxy`), so **Python 3.10+ is
 required** for the CLI. The optional LiteLLM proxies below are separate; one
 installer sets up **both** of them because on Windows they are usually wanted
 together:
 
-| | CLI (DeepAI) | Optional LiteLLM proxies |
+| | CLI (NVIDIA) | Optional LiteLLM proxies |
 |---|---|---|
-| Route | `claude` → local Python proxy → `api.deepai.org` | `:4000` CLI, `:4002` Claude Desktop |
+| Route | `claude` → local Python proxy → `api.nvidia.org` | `:4000` CLI, `:4002` Claude Desktop |
 | Config | `%USERPROFILE%\.local\share\zim-claude\` | `%USERPROFILE%\tokenjuice\litellm-config*.yaml` |
-| Credential | `%USERPROFILE%\.local\share\zim-claude\deepai.key` | `%USERPROFILE%\tokenjuice\source` |
-| Log | `...\deepai-proxy.log` | `...\logs\cli.log`, `...\logs\desktop.log` |
+| Credential | `%USERPROFILE%\.local\share\zim-claude\nvidia.key` | `%USERPROFILE%\tokenjuice\source` |
+| Log | `...\nvidia-proxy.log` | `...\logs\cli.log`, `...\logs\desktop.log` |
 
 It installs the same `zim-claude` command you get on Linux, into
 `%USERPROFILE%\.local\bin`:
@@ -1145,7 +1145,7 @@ the plain command work: it passes `-ExecutionPolicy Bypass` for that one
 invocation, so your machine's policy is untouched. Every `.ps1` here has such a
 shim for the same reason.
 
-You normally never need these: on Windows too, `zim-claude` itself talks to DeepAI
+You normally never need these: on Windows too, `zim-claude` itself talks to NVIDIA
 and never starts or health-checks these proxies. They are the optional LiteLLM
 route.
 
@@ -1160,7 +1160,7 @@ It reads `%USERPROFILE%\.local\share\zim-claude\update.json`, writes its log to
 
 | Tool | If missing |
 |---|---|
-| Python 3.10+ | required for the DeepAI translation proxy; offers `winget install Python.Python.3.12` |
+| Python 3.10+ | required for the NVIDIA translation proxy; offers `winget install Python.Python.3.12` |
 | `litellm` | offers `python -m pip install --user "litellm[proxy]"` (optional route only) |
 | Claude Code | offers Anthropic's native installer, `irm https://claude.ai/install.ps1 \| iex` |
 
@@ -1176,7 +1176,7 @@ unchanged.
 
 ## 0x08 — Claude Desktop — the `zim` gateway
 
-> **This is the optional Token Juice route, not the DeepAI CLI route.** It is
+> **This is the optional Token Juice route, not the NVIDIA CLI route.** It is
 > separate from `zim-claude`: its own port, config, log and PID file. The CLI
 > proxy steers **Claude Code**; Claude Desktop is a different app and ignores
 > those environment variables.
@@ -1242,10 +1242,10 @@ Configure it through environment variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ZIM_CLAUDE_API_KEY` | (unset) | your DeepAI key; skips the prompt and is never cached (`DEEPAI_API_KEY` works too) |
-| `ZIM_CLAUDE_MODEL` | `deepai/glm-5.3-flash` | pin a model id to skip the picker |
-| `ZIM_CLAUDE_BASE_URL` | `https://api.deepai.org` | the API root; naming an old provider is refused |
-| `ZIM_CLAUDE_CATALOG_URL` | `https://api.deepai.org/deepai_code/models` | the key-gated catalogue; it is not under `/v1` |
+| `ZIM_CLAUDE_API_KEY` | (unset) | your NVIDIA key; skips the prompt and is never cached (`NVIDIA_API_KEY` works too) |
+| `ZIM_CLAUDE_MODEL` | `nvidia/glm-5.3-flash` | pin a model id to skip the picker |
+| `ZIM_CLAUDE_BASE_URL` | `https://api.nvidia.org` | the API root; naming an old provider is refused |
+| `ZIM_CLAUDE_CATALOG_URL` | `https://api.nvidia.org/nvidia_code/models` | the key-gated catalogue; it is not under `/v1` |
 | `ZIM_CLAUDE_BIN` | `claude` on `PATH` | which claude to run |
 | `ZIM_CLAUDE_STATE_DIR` | `~/.local/share/zim-claude` | cached key, last pick and the settings file |
 | `ZIM_CLAUDE_NO_PICKER` | `0` | set to `1` to leave `/model` alone (and stop passing `--settings`) |
@@ -1264,14 +1264,14 @@ inside the settings file, `behavesAs` on each row. See
 Scripted use — no prompts at all:
 
 ```bash
-DEEPAI_API_KEY=… ZIM_CLAUDE_MODEL=deepai/glm-5.3-flash \
+NVIDIA_API_KEY=… ZIM_CLAUDE_MODEL=nvidia/glm-5.3-flash \
   zim-claude -p "explain this function"
 ```
 
 With `ZIM_CLAUDE_FREE_ONLY=1`:
 
 ```bash
-DEEPAI_API_KEY=… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
+NVIDIA_API_KEY=… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
 ```
 
 <details>
@@ -1314,16 +1314,16 @@ DEEPAI_API_KEY=… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| **It asks for a DeepAI api_key.** | first-run prompt | sign in to the DeepAI Code app once, or paste the key it saved at `~/.deepai-code/userdata/secrets/deepai-account.bin`. Cached at `~/.local/share/zim-claude/deepai.key` (mode 600) — you are not asked again |
-| **It exits 2 saying there is no terminal to ask on.** | prompts need a TTY | in a script, CI or a piped install, say what you want up front: `DEEPAI_API_KEY=… ZIM_CLAUDE_MODEL=deepai/glm-5.3-flash` |
-| **`python3 is required for the DeepAI translation proxy.`** | DeepAI is OpenAI-compatible; Claude Code is Anthropic-only; the translation layer is Python | install Python 3.8+ (`sudo apt install python3`, `sudo pacman -S python`, `sudo dnf install python3`), or set `ZIM_CLAUDE_PYTHON` |
-| **`that is a CanTrust key (ctai_…)` / `that is a Coarena key (coa_…)`** | `ZIM_CLAUDE_API_KEY` (or the cached key) holds a key from a provider this package no longer routes to | it cannot work on DeepAI, so it is refused rather than sent and reported as a bad key. Save a DeepAI key instead |
-| **`DeepAI rejected ZIM_CLAUDE_API_KEY (HTTP 401)`** | key is wrong or revoked | sign in to the DeepAI Code app again to refresh it |
-| **`this DeepAI key is valid but the account has no Theos left.`** | a 402 from DeepAI — the key is fine, the balance is not | top up in the DeepAI Code app, or choose a free model (`ZIM_CLAUDE_FREE_ONLY=1`) |
-| **`DeepAI refused this client version (HTTP 426).`** | the lane header is stale | update zim-claude (`zim-claude-update.sh`) |
-| **`DeepAI does not serve that model id.`** | a 400 `model_not_found` | the catalogue moves; pick another model from the picker |
-| **The translation proxy did not start.** | missing/too-old Python, missing proxy file after an upgrade, or a port problem | the wrapper prints the tail of `~/.local/share/zim-claude/deepai-proxy.log`. Run the proxy by hand to see its stderr (below) |
-| **`/model` does not list the DeepAI models.** | you passed your own `--settings`, or `ZIM_CLAUDE_NO_PICKER=1` is set | check `~/.local/share/zim-claude/claude-settings.json` exists and is valid JSON |
+| **It asks for a NVIDIA api_key.** | first-run prompt | sign in to the NVIDIA NIM app once, or paste the key it saved at `~/.nvidia-code/userdata/secrets/nvidia-account.bin`. Cached at `~/.local/share/zim-claude/nvidia.key` (mode 600) — you are not asked again |
+| **It exits 2 saying there is no terminal to ask on.** | prompts need a TTY | in a script, CI or a piped install, say what you want up front: `NVIDIA_API_KEY=… ZIM_CLAUDE_MODEL=nvidia/glm-5.3-flash` |
+| **`python3 is required for the NVIDIA translation proxy.`** | NVIDIA is OpenAI-compatible; Claude Code is Anthropic-only; the translation layer is Python | install Python 3.8+ (`sudo apt install python3`, `sudo pacman -S python`, `sudo dnf install python3`), or set `ZIM_CLAUDE_PYTHON` |
+| **`that is a CanTrust key (ctai_…)` / `that is a Coarena key (coa_…)`** | `ZIM_CLAUDE_API_KEY` (or the cached key) holds a key from a provider this package no longer routes to | it cannot work on NVIDIA, so it is refused rather than sent and reported as a bad key. Save a NVIDIA key instead |
+| **`NVIDIA rejected ZIM_CLAUDE_API_KEY (HTTP 401)`** | key is wrong or revoked | sign in to the NVIDIA NIM app again to refresh it |
+| **`this NVIDIA key is valid but the account has no Theos left.`** | a 402 from NVIDIA — the key is fine, the balance is not | top up in the NVIDIA NIM app, or choose a free model (`ZIM_CLAUDE_FREE_ONLY=1`) |
+| **`NVIDIA refused this client version (HTTP 426).`** | the lane header is stale | update zim-claude (`zim-claude-update.sh`) |
+| **`NVIDIA does not serve that model id.`** | a 400 `model_not_found` | the catalogue moves; pick another model from the picker |
+| **The translation proxy did not start.** | missing/too-old Python, missing proxy file after an upgrade, or a port problem | the wrapper prints the tail of `~/.local/share/zim-claude/nvidia-proxy.log`. Run the proxy by hand to see its stderr (below) |
+| **`/model` does not list the NVIDIA models.** | you passed your own `--settings`, or `ZIM_CLAUDE_NO_PICKER=1` is set | check `~/.local/share/zim-claude/claude-settings.json` exists and is valid JSON |
 | **It prints `Claude Code doesn't recognize the model "…"`.** | a `behavesAs` row did not reach Claude Code — usually because you passed your own `--settings`, which replaces the wrapper's file wholesale | the session still works, but Claude Code is assuming a 1M-token window instead of the model's real one, so a long session will 400 on length before auto-compact fires. Either drop your `--settings` or add `behavesAs` to your own `modelPicker` rows |
 | **A long session dies with a length error instead of compacting.** | same cause: the window Claude Code planned against was too large | check that `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is set in the session (`/context` shows the window it is using) and that the catalog still advertises a `contextWindow` for the model |
 | **It warns `ignoring inherited ANTHROPIC_BASE_URL=...`.** | your shell exports an `ANTHROPIC_BASE_URL` — often the old `~/tokenjuice/source` profile, a LiteLLM proxy, or CanTrust | `zim-claude` replaces it for its own process only, so plain `claude` is unaffected. The warning is informational; drop the export to silence it |
@@ -1333,7 +1333,7 @@ DEEPAI_API_KEY=… ZIM_CLAUDE_FREE_ONLY=1 zim-claude
 Run the proxy by hand to see its stderr:
 
 ```bash
-python3 ~/.local/bin/zim-claude-deepai-proxy --port 0 --upstream https://api.deepai.org
+python3 ~/.local/bin/zim-claude-nvidia-proxy --port 0 --upstream https://api.nvidia.org
 ```
 
 ### Windows-specific
@@ -1349,7 +1349,7 @@ python3 ~/.local/bin/zim-claude-deepai-proxy --port 0 --upstream https://api.dee
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| **Desktop picker is empty / model missing.** | a non-claude name is silently dropped by the app | confirm `verify.sh` shows a `claude*` id from `/v1/models`. This is the Token Juice gateway, not the DeepAI CLI |
+| **Desktop picker is empty / model missing.** | a non-claude name is silently dropped by the app | confirm `verify.sh` shows a `claude*` id from `/v1/models`. This is the Token Juice gateway, not the NVIDIA CLI |
 | **Desktop requests fail with 400.** | the upstream rejected Anthropic-only fields | ensure `drop_params: true` is on the model entry (it is by default here) |
 | **`{"error":{"message":"No connected db.","type":"no_db_connection"}}`** | the gateway key did not match `master_key` | make sure the app's *Gateway API key* is exactly `sk-claude-desktop-local` (or whatever `CLAUDE_DESKTOP_LITELLM_KEY` you set). With no matching key LiteLLM treats it as a DB-backed virtual key and there is no DB, hence the odd message |
 
@@ -1357,14 +1357,14 @@ python3 ~/.local/bin/zim-claude-deepai-proxy --port 0 --upstream https://api.dee
 
 ## 0x0B — Notes for maintainers
 
-**The translation proxy is load-bearing, not a convenience.** DeepAI has no
+**The translation proxy is load-bearing, not a convenience.** NVIDIA has no
 `/v1/messages` route, so there is no direct `ANTHROPIC_BASE_URL` that works.
-`scripts/zim-claude-deepai-proxy` must translate messages, tools, tool results,
+`scripts/zim-claude-nvidia-proxy` must translate messages, tools, tool results,
 streaming SSE, errors and usage. The unit/integration tests in
-`tests/test-deepai-proxy.py` cover each direction; run them directly with
-`python3 tests/test-deepai-proxy.py` (33 tests).
+`tests/test-nvidia-proxy.py` cover each direction; run them directly with
+`python3 tests/test-nvidia-proxy.py` (33 tests).
 
-**Tool calls are native, and that is the point of the switch.** DeepAI honours
+**Tool calls are native, and that is the point of the switch.** NVIDIA honours
 `tools`, `tool_choice` in all three forms, parallel calls, and `role: "tool"`. The
 proxy translates `tool_use` → `tool_calls` and `tool_result` → `role: "tool"`
 directly. There is no prompt contract, no fence parser and no splitter — if you
@@ -1377,9 +1377,9 @@ sends sets `stream` explicitly, and the fake upstream in the tests enforces the
 same rule so a regression fails there instead of in front of a user.
 
 **The model id is prefixed on the harness side and bare on the wire.** The harness
-names models `deepai/glm-5.3-flash`; the upstream answers to `glm-5.3-flash`. The
+names models `nvidia/glm-5.3-flash`; the upstream answers to `glm-5.3-flash`. The
 prefix is stripped in `upstream_model()`. Anthropic tier names Claude Code invents
-for background calls are mapped to the session's model, because DeepAI has no such
+for background calls are mapped to the session's model, because NVIDIA has no such
 ids.
 
 **The catalogue is key-gated, and the tier is authoritative.** `theosPerRequest ==
@@ -1404,7 +1404,7 @@ asserts them by name:
   the model's provider was `anthropic`. The optional proxy registers its models as
   `openai/*`, so the one route Claude Code used returned **500** while
   `/v1/chat/completions` kept working — the proxy looked fine and every request
-  failed. (The DeepAI proxy is separate and does not use litellm.)
+  failed. (The NVIDIA proxy is separate and does not use litellm.)
 - **`uvloop>=0.22.1`** — litellm hardcodes uvicorn's event loop to uvloop on Linux
   (`litellm/proxy/proxy_cli.py`; no flag or env var overrides it). uvloop below
   0.22 imports `BaseDefaultEventLoopPolicy`, which **Python 3.14 removed**, so the
@@ -1412,7 +1412,7 @@ asserts them by name:
 
 **The LiteLLM venv is separate from anything else on purpose.** `litellm[proxy]`
 requires `rich<14.0`, while `textual` 8.x requires `rich>=14.2` — an environment
-holding both cannot resolve at all. Keep the DeepAI proxy stdlib-only so it never
+holding both cannot resolve at all. Keep the NVIDIA proxy stdlib-only so it never
 joins that venv.
 
 **A venv is built on the target machine, never shipped.** `pyvenv.cfg`, the
@@ -1445,9 +1445,9 @@ overwritten. The same test allows only that one shipped key and fails the suite 
 any other `tj_…`/`lfu_…`/`thk_…` key appears in a tracked file, so an accidental
 paste is caught before it is committed rather than after it is pushed.
 
-**The DeepAI key is not shipped and must never be.** It is cached at
-`~/.local/share/zim-claude/deepai.key` (mode 600) and only read from there, from
-`DEEPAI_API_KEY` / `ZIM_CLAUDE_API_KEY`, or from the DeepAI Code app's own saved
+**The NVIDIA key is not shipped and must never be.** It is cached at
+`~/.local/share/zim-claude/nvidia.key` (mode 600) and only read from there, from
+`NVIDIA_API_KEY` / `ZIM_CLAUDE_API_KEY`, or from the NVIDIA NIM app's own saved
 secret. The repository's tests run against a stub key and a fake upstream.
 
 **Line endings are pinned in `.gitattributes`.** Git for Windows defaults to
@@ -1462,7 +1462,7 @@ CRLF for cmd.exe's parser.
 <details>
 <summary><b>Is this actually free?</b></summary>
 
-The 11 free models cost **0 Theos per call** — that is DeepAI's own
+The 11 free models cost **0 Theos per call** — that is NVIDIA's own
 `theosPerRequest == "0"`, not a rounding of a small number. The paid models on the
 same endpoint spend Theos, and the picker shows the cost before you choose. Set
 `ZIM_CLAUDE_FREE_ONLY=1` and the paid ones are not even offered.
@@ -1480,9 +1480,9 @@ system-wide daemon is installed.
 </details>
 
 <details>
-<summary><b>Why not just set <code>ANTHROPIC_BASE_URL</code> to DeepAI?</b></summary>
+<summary><b>Why not just set <code>ANTHROPIC_BASE_URL</code> to NVIDIA?</b></summary>
 
-Because DeepAI has no `/v1/messages` route. Every turn would 404. The protocol
+Because NVIDIA has no `/v1/messages` route. Every turn would 404. The protocol
 adapter is not optional — it is the entire mechanism.
 
 </details>
@@ -1490,7 +1490,7 @@ adapter is not optional — it is the entire mechanism.
 <details>
 <summary><b>Is the tool loop real, or emulated?</b></summary>
 
-Real. DeepAI accepts `tools`, honours `tool_choice` in all three forms, returns
+Real. NVIDIA accepts `tools`, honours `tool_choice` in all three forms, returns
 populated `message.tool_calls` with `finish_reason: "tool_calls"`, supports
 parallel calls, and accepts `role: "tool"` with `tool_call_id`. The proxy
 translates structurally. There is no prompt contract and no fence parser to
@@ -1499,7 +1499,7 @@ break.
 </details>
 
 <details>
-<summary><b>What happens if DeepAI changes the API?</b></summary>
+<summary><b>What happens if NVIDIA changes the API?</b></summary>
 
 The proxy names the failure precisely instead of guessing: `426` means the lane
 header is stale (update zim-claude), `400 model_not_found` means the catalogue
@@ -1514,7 +1514,7 @@ no code change.
 
 Yes — `ZIM_CLAUDE_PROXY_URL=http://127.0.0.1:9000` makes the wrapper skip starting
 its own and point `claude` at yours. It must speak Anthropic Messages on the front
-and reach DeepAI on the back.
+and reach NVIDIA on the back.
 
 </details>
 
@@ -1526,7 +1526,7 @@ and reach DeepAI on the back.
   ┌──────────────────────────────────────────────────────────────────────┐
   │                                                                      │
   │   $ zim-claude                                                       │
-  │   ▸ 32 text models on api.deepai.org — 11 free                       │
+  │   ▸ 32 text models on api.nvidia.org — 11 free                       │
   │   select 1-32 [4]: 4                                                 │
   │                                                                      │
   │   [ok] key        [ok] catalogue    [ok] proxy 127.0.0.1:41237       │
